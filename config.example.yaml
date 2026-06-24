@@ -1,0 +1,140 @@
+# RooCode 配置示例
+#
+# 使用方法：
+#   1. 复制到以下任一位置（后者覆盖前者）：
+#        ~/.RooCode/config.yaml          # 全局
+#        ./.RooCode/config.yaml          # 项目
+#        ./.RooCode/config.local.yaml    # 本地覆盖（建议加入 .gitignore）
+#   2. 填入 API Key 或设置对应环境变量
+#   3. 在项目目录运行：roocode
+#
+# 环境变量引用：api_key 等字段支持 ${VAR_NAME} 语法
+
+# ---------------------------------------------------------------------------
+# LLM 提供商（至少配置一个）
+# ---------------------------------------------------------------------------
+providers:
+  # --- Anthropic 官方 API ---
+  - name: anthropic
+    protocol: anthropic                    # anthropic | openai | openai-compat
+    base_url: https://api.anthropic.com
+    api_key: ${ANTHROPIC_API_KEY}          # 或直接写 sk-ant-...（勿提交到 Git）
+    model: claude-sonnet-4-20250514
+    thinking: false                        # true = 启用 extended thinking
+    # context_window: 200000               # 可选，显式覆盖上下文窗口（token）
+    # max_output_tokens: 8192              # 可选；thinking 模式下默认更高
+
+  # --- OpenAI 官方 API（多 provider 时启动可选择）---
+  # - name: openai
+  #   protocol: openai
+  #   base_url: https://api.openai.com/v1
+  #   api_key: ${OPENAI_API_KEY}
+  #   model: gpt-4o
+  #   thinking: false
+
+  # --- OpenAI 兼容端点（Azure、本地代理、第三方 MaaS 等）---
+  # - name: openai-compat
+  #   protocol: openai-compat
+  #   base_url: https://your-endpoint.example.com/v1
+  #   api_key: ${OPENAI_API_KEY}
+  #   model: your-model-name
+  #   thinking: true
+
+# ---------------------------------------------------------------------------
+# 默认权限模式
+# ---------------------------------------------------------------------------
+# default          — 读放行，写/命令需确认
+# acceptEdits      — 写操作自动放行
+# plan             — 规划模式，限制工具集
+# bypassPermissions — 全部放行（YOLO）
+# dontAsk          — 不弹确认，等同全放行
+# custom           — 全部需确认
+permission_mode: default
+
+# ---------------------------------------------------------------------------
+# 子 Agent / 团队
+# ---------------------------------------------------------------------------
+enable_fork: false                 # 允许空 subagent_type 时 Fork 当前对话
+enable_verification_agent: false   # 启用内置 Verification 子 Agent
+enable_coordinator_mode: false     # 团队协调者模式（Lead 合成队友输出）
+teammate_mode: ""                  # 队友后端：""（自动）| "in-process"
+
+# ---------------------------------------------------------------------------
+# Git Worktree 隔离
+# ---------------------------------------------------------------------------
+worktree:
+  symlink_directories:             # 创建 worktree 时 symlink 的目录
+    - node_modules
+    - .venv
+    - vendor
+  stale_cleanup_interval: 3600     # 过期清理检查间隔（秒）
+  stale_cutoff_hours: 24           # 超过此小时数且无改动的 worktree 会被清理
+
+# ---------------------------------------------------------------------------
+# MCP 服务器（可选）
+# ---------------------------------------------------------------------------
+mcp_servers:
+  # stdio 模式（本地进程）
+  - name: context7
+    command: npx
+    args: ["-y", "@upstash/context7-mcp"]
+    env:                             # 可选：传给子进程的环境变量
+      CONTEXT7_API_KEY: ${CONTEXT7_API_KEY}
+
+  # HTTP 模式（远程 MCP 服务）
+  # - name: remote-mcp
+  #   url: https://mcp.example.com/sse
+  #   headers:
+  #     Authorization: "Bearer ${MCP_TOKEN}"
+
+# ---------------------------------------------------------------------------
+# Hooks（可选）
+# ---------------------------------------------------------------------------
+# 支持的事件：
+#   startup, shutdown, session_start, session_end,
+#   turn_start, turn_end, pre_tool_use, post_tool_use,
+#   pre_send, post_receive, error, compact, permission_request,
+#   file_change, command_execute
+#
+# action.type：command | prompt | http | agent
+# 条件表达式 if：例如 tool == "Bash" && args.command matches "rm *"
+hooks:
+  - id: log-bash
+    event: pre_tool_use
+    if: tool == "Bash"
+    action:
+      type: command
+      command: echo "[hook] Bash: $TOOL_ARGS.command"
+      timeout: 10
+
+  # pre_tool_use + reject: true 可拒绝工具执行
+  # - id: block-rm-rf
+  #   event: pre_tool_use
+  #   if: tool == "Bash" && args.command matches "rm -rf*"
+  #   reject: true
+  #   action:
+  #     type: prompt
+  #     message: "Blocked destructive command"
+
+  # - id: on-startup
+  #   event: startup
+  #   async: true
+  #   action:
+  #     type: command
+  #     command: echo "RooCode started in $(pwd)"
+
+# ---------------------------------------------------------------------------
+# 权限规则（单独文件，此处仅作参考）
+# ---------------------------------------------------------------------------
+# 规则文件路径（优先级递增）：
+#   ~/.RooCode/permissions.yaml
+#   ./.RooCode/permissions.yaml
+#   ./.RooCode/permissions.local.yaml
+#
+# 示例 permissions.yaml：
+#   - rule: Bash(npm test*)
+#     effect: allow
+#   - rule: Bash(rm *)
+#     effect: deny
+#   - rule: WriteFile(.RooCode/plans/*)
+#     effect: allow

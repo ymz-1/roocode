@@ -1,0 +1,353 @@
+# ch03: 工具系统 Spec
+
+## 1. 背景
+
+ch02 让 LLM 能说话，但 LLM 只是文字流；Coding Agent 真正能在仓库里干活靠的是「函数调用」。ch03 在 `RooCode/tools/` 落地 Function Calling 三步循环所需的全部抽象：统一的 `Tool` ABC 基类、`ToolRegistry` 注册中心、可序列化成 Anthropic 与 OpenAI 两种协议的 schema、流式 tool_use 事件类型，以及 6 个核心工具。没有这一章，ch04 Agent Loop 收到工具调用事件后无法把工具名映射到具体执行器，所有后续工具（ToolSearch、AskUserQuestion、Skill、Worktree、Team、SubAgent、MCP wrapper）也无处挂靠。
+
+## 2. 目标
+
+交付 `tools.Tool` ABC 与 `tools.ToolRegistry` 注册中心，统一所有工具的 name / description / params_model / category / execute 五段式契约；交付 `create_default_registry()` 一次性注册 6 个核心工具（ReadFile / WriteFile / EditFile / Bash / Glob / Grep）；以 Pydantic `BaseModel` 直接生成 JSON Schema，省去手写两遍 schema 的负担；交付 deferred 工具协议 + `ToolSearchTool` 做渐进式工具披露。给 ch04 Agent Loop、ch07 MCP、ch11 Skill `allowedTools`、ch13 SubAgent 工具过滤、ch15 Team 等下游使用。
+
+## 3. 功能需求
+
+- F1: 提供统一的工具返回值 `ToolResult(output: str, is_error: bool = False)`，所有工具结果都用同一形状回灌会话。
+- F2: 提供 `ToolCategory = Literal["read", "write", "command"]`，用于权限分类与并行批次划分（read-only + `is_concurrency_safe` 工具可并发，write / command 串行）。
+- F3: 定义 `Tool` ABC 基类，声明 `name` / `description` / `params_model` / `category` / `execute` 字段与方法，所有内置 / MCP / Skill / Team 工具继承该类。`params_model` 用 Pydantic `BaseModel` 描述参数；`get_schema()` 直接 `model_json_schema()` 出 JSON Schema。
+- F4: 提供 `should_defer: bool` 类属性，允许工具声明「初次请求时不进 schema 列表，由 ToolSearch 按需取出」，供 ch07 MCP / ch15 Team / `AskUserQuestion` 等专用工具采用。
+- F5: 提供 `ToolRegistry`，支持 `register` / `get` / `list_tools` 三种基础操作，外加 `enable` / `disable` / `is_enabled` 控制启停、`mark_discovered` / `is_discovered` 跟踪 deferred 工具是否已被披露。
+- F6: 提供按协议导出工具 schema 的能力：`get_all_schemas(protocol)` 默认输出 Anthropic 形状 `{name, description, input_schema}`，遇到 `protocol == "openai"` 时在边缘转成 `{type: "function", name, description, parameters}`；deferred 且未 discovered 的工具默认不出现在 schema 列表里。
+- F7: 提供 deferred 工具的两种查询入口：按名精确选（`search.find_deferred_by_names`，对应 `select:Name1,Name2`）与按关键词搜（`search.search_deferred`，在 name / description 中匹配并打分）；命中后自动 `mark_discovered`。
+- F8: 提供 `create_default_registry(file_cache)` 工厂，一次性把 6 个核心工具注册好；TUI 装配阶段直接拿到可用 Registry。
+- F9: ReadFile 工具：读文本文件并按行号输出 `<line_no>\t<content>`（1-based）；处理文件不存在 / 路径不是文件两类边界；支持 `offset` / `limit` 切片；命中 `FileCache` 时跳过实际 IO。
+- F10: WriteFile 工具：写入指定路径，目录不存在时 `path.parent.mkdir(parents=True, exist_ok=True)` 自动创建中间目录；写完后 `FileCache.invalidate`。
+- F11: EditFile 工具：基于 `old_string` 唯一匹配在文件里做一次性替换；处理「文件不存在」「未匹配」「匹配多次」三类边界，命中后 `FileCache.invalidate`。
+- F12: Bash 工具：通过 `asyncio.create_subprocess_shell` 启动子进程，捕获 stdout / stderr / 退出码；用 `asyncio.wait_for(timeout)` 控制超时，超时与非零退出区分清楚（is_error 区分）。
+- F13: Glob 工具：用 `Path.glob(pattern)` 递归匹配文件名，结果按字典序输出相对路径；跳过 `SKIP_DIRS` 子树；无匹配时返回 `No files matched the pattern.`。
+- F14: Grep 工具：`re.compile` + `include` basename glob 过滤 + 逐行扫描，输出 `<rel>:<line_num>:<line>`；遇到非法正则返回结构化错误；跳过 `SKIP_DIRS` 子树；无匹配时返回 `No matches found.`。
+- F15: ToolSearch 工具：把 deferred 工具按 `select:` / 关键词两种形态暴露给模型；命中后 `mark_discovered`；未命中时回退到列出全部 deferred 工具名。
+- F16: AskUserQuestion 工具（deferred）：把结构化问题经 `asyncio.Future` 交给 TUI 渲染，阻塞等待用户回应；带 5 分钟超时；TUI 通过 `_pending_event` 读取问题并 `set_result` 解阻塞。
+- F17: 流式事件类型 `TextDelta` / `ToolCallStart` / `ToolCallDelta` / `ToolCallComplete` / `ThinkingDelta` / `ThinkingComplete` / `StreamEnd` 集中定义在 `RooCode/tools/base.py`，便于 LLM client 与 Agent Loop 共享类型。
+- F18: 提供单工具结果上限常量 `MAX_OUTPUT_CHARS = 10000`，由 ch04 / ch08 在回灌会话前据此截断或落盘，避免单工具撑爆下一轮上下文。
+
+## 4. 非功能需求
+
+- N1: Tool 子类无内部状态约束：核心工具大多用零参 `__init__` 即可注册；带可选注入（FileCache）的工具靠依赖注入实现可测试。
+- N2: ToolRegistry 非并发安全——只允许在装配阶段写入，运行期只读；MCP / SubAgent / Skill 等都在 `App._init_after_login` 阶段一次性注册完毕。
+- N3: 工具实现不允许依赖上层模块（agent / skills / teams），`RooCode/tools/` 处于底层；只能用 `RooCode.cache.FileCache`（typing-only）做可选注入。
+- N4: 工具 `execute` 是 `async` 方法，必须能响应 `asyncio.CancelledError` 并尽快退出；长命令（Bash）依赖 `asyncio.wait_for` 超时机制兜底。
+- N5: Schema 形态稳定：以 Anthropic 形状为基础（Pydantic `model_json_schema()` 直接出形），OpenAI 形状在 `ToolRegistry.get_all_schemas` 边缘做形状转换，避免每个 Tool 各写两份 schema。
+
+## 5. 设计概要
+
+- 核心数据结构: `Tool` ABC、`ToolResult` dataclass、`ToolCategory` Literal、`SKIP_DIRS` set、`MAX_OUTPUT_CHARS` int、`ToolRegistry` 类、6 个核心工具子类、`ToolSearchTool`（持有 Registry + Protocol）、`AskUserTool`（持 `_pending_event: AskUserEvent | None`）。
+- 主流程（一次工具调用从 LLM 到磁盘）:
+ 1. Agent Loop 收到 `ToolCallComplete`；
+ 2. 通过 `ToolRegistry.get(name)` 找到工具，未知 / disabled 工具回灌结构化错误；
+ 3. 走权限检查（ch06）；
+ 4. 走 `pre_tool_use` hook（ch12）；
+ 5. `params = tool.params_model.model_validate(tc.arguments)` 做 Pydantic 校验；
+ 6. `result = await tool.execute(params)`；
+ 7. 走 `post_tool_use` hook，结果按 `MAX_OUTPUT_CHARS` 截断后落 tool_result。
+- 调用链:
+ - 装配: `App._init_after_login` → `create_default_registry(file_cache)` → 追加 `LoadSkill` / `ToolSearchTool` / `AskUserTool` / `EnterWorktreeTool` / `ExitWorktreeTool` / `AgentTool` / `team_create_tool` / `team_delete_tool`；MCP ready 时把 MCP 工具也注册进来。
+ - Schema 导出: Agent Loop 每轮取 `registry.get_all_schemas(protocol)` 传给 `LLMClient.stream`。
+ - 执行: Agent Loop 内 `_execute_single_tool_direct` 统一通过 `registry.get` + Pydantic 校验 + `await tool.execute` 调用。
+ - 并发批次: `partition_tool_calls` 按 `tool.is_concurrency_safe` 把连续的并发安全调用归到同一批。
+- 与其他模块的交互:
+ - 被依赖: `RooCode/agent.py`（取 schema、查工具、执行）、`RooCode/app.py`（创建并注册）、`RooCode/mcp/manager.py`（注册 MCP 工具 wrapper）、`RooCode/agents/tool_filter.py`（SubAgent 工具过滤复制 Registry）、`RooCode/skills/executor.py`（用 `allowedTools` 拷贝过滤的 Registry）、`RooCode/hooks/`（按 ToolName 覆盖）。
+ - 依赖: 仅 Python 标准库（asyncio / pathlib / re）+ Pydantic（用于 params_model 出 JSON Schema），不依赖任何上层模块。
+
+## 6. Out of Scope
+
+- 工具描述自适应（例如 Bash 描述根据当前 sandbox 模式动态生成）：当前所有描述都是类属性常量。
+- 文件读取的图片 / PDF / Notebook 解析：本章只支持文本 + 行号输出。
+- EditFile 的 `replace_all` 选项：当前要求 `old_string` 唯一。
+- Bash 危险命令静态校验：放到 ch06 权限系统。
+- Bash 后台任务 / Sandbox 模式 / sed-edit 解析：不在 ch03 范围。
+- 工具输出大结果存盘（spillover）：放到 ch08 `RooCode/context/`。
+- 细化的工具元数据（isReadOnly / isDestructive / maxResultSizeChars 等）：当前用 `ToolCategory` + `is_concurrency_safe` + 全局 `MAX_OUTPUT_CHARS` 简化表达，细化留给后续章节。
+- 协议层的 `cache_control` / `prompt caching`：放到 ch04 / ch08。
+
+## 7. 完成定义
+
+见 [checklist.md](checklist.md)，所有条目勾上即完成。
+
+
+
+# ch03: 工具系统 Tasks
+
+> 任务粒度: 每个任务可在一次会话内完成，可独立交付。
+
+## T1: 定义 `Tool` ABC 与 `ToolResult` / `ToolCategory`
+- 影响文件: `RooCode/tools/base.py`
+- 依赖任务: 无
+- 完成标准:
+ - `RooCode/tools/base.py:9` 定义 `SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".tox", ".mypy_cache"}`；
+ - `RooCode/tools/base.py:11` 定义 `MAX_OUTPUT_CHARS = 10000`；
+ - `RooCode/tools/base.py:13` 定义 `ToolCategory = Literal["read", "write", "command"]`；
+ - `RooCode/tools/base.py:16-19` 定义 `@dataclass ToolResult(output: str, is_error: bool = False)`；
+ - `RooCode/tools/base.py:22-45` 定义 `Tool(ABC)`：类属性 `name`/`description`/`params_model`/`category`/`is_concurrency_safe`/`is_system_tool`/`should_defer`，`is_read_only` property、`get_schema()` 方法、`@abstractmethod async def execute()`。
+
+## T2: 定义流式事件类型
+- 影响文件: `RooCode/tools/base.py`
+- 依赖任务: T1
+- 完成标准: `RooCode/tools/base.py:50-92` 定义 7 个 dataclass：`TextDelta` / `ToolCallStart` / `ToolCallDelta` / `ToolCallComplete` / `ThinkingDelta` / `ThinkingComplete` / `StreamEnd`，以及 `StreamEvent` Union 别名。`ToolCallComplete` 必含 `tool_id` / `tool_name` / `arguments: dict[str, Any]`。
+
+## T3: 实现 `ToolRegistry` 与 schema 转换
+- 影响文件: `RooCode/tools/__init__.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/__init__.py:11-39` 实现 `ToolRegistry.__init__` + `register` / `get` / `is_enabled` / `enable` / `disable` / `enable_all` / `mark_discovered` / `is_discovered`；
+ - `RooCode/tools/__init__.py:41-48` 实现 `get_deferred_tool_names`：返回 `should_defer=True` 且未 discovered 且未 disabled 的工具名；
+ - `RooCode/tools/__init__.py:50-79` 实现 `search_deferred(query, max_results, protocol)`：在 name / description 中按词打分（`name in name_lower` +10，`name in desc_lower` +5，分词 +3 / +1），按分数倒序裁剪 max_results；
+ - `RooCode/tools/__init__.py:81-101` 实现 `find_deferred_by_names(names, protocol)`：仅返回 deferred 工具的 schema；
+ - `RooCode/tools/__init__.py:103-104` 实现 `list_tools`；
+ - `RooCode/tools/__init__.py:106-123` 实现 `get_all_schemas(protocol)`：跳过 disabled 与未 discovered 的 deferred，protocol=="openai" 时输出 `{type: "function", name, description, parameters}`。
+
+## T4: 实现 ReadFile 工具
+- 影响文件: `RooCode/tools/read_file.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/read_file.py:14-17` 定义 `Params(file_path, offset=0, limit=2000)`；
+ - `RooCode/tools/read_file.py:20-51` 实现 `ReadFile`：`name="ReadFile"`、`category="read"`、`is_concurrency_safe=True`；处理文件不存在 / 不是文件两类错误；`offset` / `limit` 切片后输出 `f"{i + offset + 1}\t{line}"`；如注入了 `FileCache` 走缓存。
+
+## T5: 实现 WriteFile 工具
+- 影响文件: `RooCode/tools/write_file.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/write_file.py:14-16` 定义 `Params(file_path, content)`；
+ - `RooCode/tools/write_file.py:19-37` 实现 `WriteFile`：`category="write"`；写前 `path.parent.mkdir(parents=True, exist_ok=True)`；写入后 `FileCache.invalidate`；成功输出 `Successfully wrote to <path>`。
+
+## T6: 实现 EditFile 工具
+- 影响文件: `RooCode/tools/edit_file.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/edit_file.py:14-17` 定义 `Params(file_path, old_string, new_string)`；
+ - `RooCode/tools/edit_file.py:20-56` 实现 `EditFile`：`category="write"`；唯一性校验三分支：`count == 0` → `old_string not found`，`count > 1` → `found N times, must be unique`，`count == 1` → `content.replace(..., 1)` 写回；命中 `FileCache.invalidate`。
+
+## T7: 实现 Bash 工具
+- 影响文件: `RooCode/tools/bash.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/bash.py:9` 定义 `MAX_TIMEOUT = 600`；
+ - `RooCode/tools/bash.py:12-14` 定义 `Params(command, timeout=120)`；
+ - `RooCode/tools/bash.py:17-49` 实现 `Bash`：`category="command"`；`asyncio.create_subprocess_shell` + `asyncio.wait_for(timeout=min(params.timeout, MAX_TIMEOUT))`；输出含 `STDOUT:` / `STDERR:` 两段或 `(no output)`；超时输出 `Error: command timed out after Ns`；`is_error = (returncode != 0)`。
+
+## T8: 实现 Glob 工具
+- 影响文件: `RooCode/tools/glob.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/glob.py:10-12` 定义 `Params(pattern, path=".")`；
+ - `RooCode/tools/glob.py:15-38` 实现 `Glob`：`is_concurrency_safe=True`；`base.glob(params.pattern)` + 过滤 `SKIP_DIRS` + 仅文件 + 字典序输出相对路径；空结果输出 `No files matched the pattern.`。
+
+## T9: 实现 Grep 工具
+- 影响文件: `RooCode/tools/grep.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/grep.py:11-14` 定义 `Params(pattern, path=".", include="")`；
+ - `RooCode/tools/grep.py:17-55` 实现 `Grep`：`is_concurrency_safe=True`；`re.compile` 捕获 `re.error`；`include` 拼成 `**/<include>` glob；逐行 `regex.search` 后输出 `f"{rel}:{line_num}:{line}"`；跳过 `SKIP_DIRS` 与无法读取的文件；空结果输出 `No matches found.`。
+
+## T10: 实现 ToolSearch 工具与 deferred 协议
+- 影响文件: `RooCode/tools/impl/__init__.py`、`RooCode/tools/impl/tool_search.py`
+- 依赖任务: T3
+- 完成标准:
+ - `RooCode/tools/impl/tool_search.py:14-16` 定义 `ToolSearchParams(query, max_results=5)`；
+ - `RooCode/tools/impl/tool_search.py:19-46` 定义 `ToolSearchTool`：持有 `registry` / `protocol`；自定义 `get_schema()` 以 strip title；`should_defer = False`（自身从不 defer）；
+ - `RooCode/tools/impl/tool_search.py:48-80` 实现 `execute`：`select:` 前缀走 `find_deferred_by_names`，否则走 `search_deferred`；未命中返回 `No matching deferred tools for "<q>". Available: <names>`；命中后逐个 `registry.mark_discovered(s["name"])`，输出 `Found N tool(s)...` + JSON 序列化的 schema。
+
+## T11: 实现 AskUserQuestion 工具
+- 影响文件: `RooCode/tools/ask_user.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/ask_user.py:11-18` 定义 `QuestionItem(type, name, message, options)`；
+ - `RooCode/tools/ask_user.py:21-24` 定义 `AskUserParams(questions: list[QuestionItem])`；
+ - `RooCode/tools/ask_user.py:27-34` 定义 `AskUserEvent(questions, future)`；
+ - `RooCode/tools/ask_user.py:37-75` 实现 `AskUserTool`：`should_defer = True`、`is_system_tool = True`；`execute` 创建 `asyncio.Future`、写 `self._pending_event`、`asyncio.wait_for(future, timeout=300)`；超时返回 `User did not respond within 5 minutes`；最终输出 `{q.name}: {answer}` 多行。
+
+## T12: 拼装 `create_default_registry`
+- 影响文件: `RooCode/tools/__init__.py`
+- 依赖任务: T4, T5, T6, T7, T8, T9
+- 完成标准: `RooCode/tools/__init__.py:126-144` 实现 `create_default_registry(file_cache=None) -> ToolRegistry`：在函数体内 lazy import 6 个工具类，逐个 `registry.register(...)`，ReadFile / WriteFile / EditFile 传入 `file_cache`。
+
+## T13: 接入主流程
+- 影响文件: `RooCode/app.py`、`RooCode/agent.py`
+- 依赖任务: T10, T11, T12
+- 完成标准:
+ - `RooCode/app.py:77` `from RooCode.tools import ToolRegistry, create_default_registry`；
+ - `RooCode/app.py:535` `self.registry: ToolRegistry = create_default_registry(file_cache=self.file_cache)`；
+ - `RooCode/app.py:644-645` `self.registry.register(ToolSearchTool(self.registry, protocol=provider.protocol))`；
+ - `RooCode/app.py:647` `self.registry.register(AskUserTool())`；
+ - `RooCode/agent.py:33` `from RooCode.tools import ToolRegistry`；
+ - `RooCode/agent.py:218-232` `partition_tool_calls` 用 `tool.is_concurrency_safe` 分批；
+ - `RooCode/agent.py:500` `tools = self.registry.get_all_schemas(self.protocol)` 取 schema；
+ - `RooCode/agent.py:491` `deferred_names = self.registry.get_deferred_tool_names()` 拼 system reminder；
+ - `RooCode/agent.py:745` `tool = self.registry.get(tc.tool_name)`；
+ - `RooCode/agent.py:767` `params = tool.params_model.model_validate(tc.arguments)` + `result = await tool.execute(params)`。
+
+## T14: 端到端验证
+- 影响文件: 无（仅运行验证）
+- 依赖任务: T13
+- 完成标准:
+ - `python -m compileall RooCode` 通过；
+ - `ruff check RooCode/tools/` 无报错；
+ - `pytest tests/test_tool_search.py -q` 全部通过；
+ - `pytest tests/test_agent.py::test_single_step_tool_call tests/test_agent.py::test_multi_step_autonomous -q` 通过（用 `create_default_registry()` + MockLLMClient 跑 ReadFile/WriteFile 端到端）；
+ - 在 TUI 输入 `请读取 README.md 并告诉我前 5 行`，Agent 会调用 `ReadFile`，对话区返回带行号的文本（如 `1\t# RooCode`）；
+ - 在 TUI 输入 `跑一下 ls -la`，Agent 会调用 `Bash`，对话区输出含 `STDOUT:` 段；
+ - 留存证据: 任一后续章节（ch04-ch15）能正常工作本身就说明工具系统接通。
+
+## 进度
+- [ ] T1
+- [ ] T2
+- [ ] T3
+- [ ] T4
+- [ ] T5
+- [ ] T6
+- [ ] T7
+- [ ] T8
+- [ ] T9
+- [ ] T10
+- [ ] T11
+- [ ] T12
+- [ ] T13
+- [ ] T14
+
+
+
+# ch03: 工具系统 Tasks
+
+> 任务粒度: 每个任务可在一次会话内完成，可独立交付。
+
+## T1: 定义 `Tool` ABC 与 `ToolResult` / `ToolCategory`
+- 影响文件: `RooCode/tools/base.py`
+- 依赖任务: 无
+- 完成标准:
+ - `RooCode/tools/base.py:9` 定义 `SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".tox", ".mypy_cache"}`；
+ - `RooCode/tools/base.py:11` 定义 `MAX_OUTPUT_CHARS = 10000`；
+ - `RooCode/tools/base.py:13` 定义 `ToolCategory = Literal["read", "write", "command"]`；
+ - `RooCode/tools/base.py:16-19` 定义 `@dataclass ToolResult(output: str, is_error: bool = False)`；
+ - `RooCode/tools/base.py:22-45` 定义 `Tool(ABC)`：类属性 `name`/`description`/`params_model`/`category`/`is_concurrency_safe`/`is_system_tool`/`should_defer`，`is_read_only` property、`get_schema()` 方法、`@abstractmethod async def execute()`。
+
+## T2: 定义流式事件类型
+- 影响文件: `RooCode/tools/base.py`
+- 依赖任务: T1
+- 完成标准: `RooCode/tools/base.py:50-92` 定义 7 个 dataclass：`TextDelta` / `ToolCallStart` / `ToolCallDelta` / `ToolCallComplete` / `ThinkingDelta` / `ThinkingComplete` / `StreamEnd`，以及 `StreamEvent` Union 别名。`ToolCallComplete` 必含 `tool_id` / `tool_name` / `arguments: dict[str, Any]`。
+
+## T3: 实现 `ToolRegistry` 与 schema 转换
+- 影响文件: `RooCode/tools/__init__.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/__init__.py:11-39` 实现 `ToolRegistry.__init__` + `register` / `get` / `is_enabled` / `enable` / `disable` / `enable_all` / `mark_discovered` / `is_discovered`；
+ - `RooCode/tools/__init__.py:41-48` 实现 `get_deferred_tool_names`：返回 `should_defer=True` 且未 discovered 且未 disabled 的工具名；
+ - `RooCode/tools/__init__.py:50-79` 实现 `search_deferred(query, max_results, protocol)`：在 name / description 中按词打分（`name in name_lower` +10，`name in desc_lower` +5，分词 +3 / +1），按分数倒序裁剪 max_results；
+ - `RooCode/tools/__init__.py:81-101` 实现 `find_deferred_by_names(names, protocol)`：仅返回 deferred 工具的 schema；
+ - `RooCode/tools/__init__.py:103-104` 实现 `list_tools`；
+ - `RooCode/tools/__init__.py:106-123` 实现 `get_all_schemas(protocol)`：跳过 disabled 与未 discovered 的 deferred，protocol=="openai" 时输出 `{type: "function", name, description, parameters}`。
+
+## T4: 实现 ReadFile 工具
+- 影响文件: `RooCode/tools/read_file.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/read_file.py:14-17` 定义 `Params(file_path, offset=0, limit=2000)`；
+ - `RooCode/tools/read_file.py:20-51` 实现 `ReadFile`：`name="ReadFile"`、`category="read"`、`is_concurrency_safe=True`；处理文件不存在 / 不是文件两类错误；`offset` / `limit` 切片后输出 `f"{i + offset + 1}\t{line}"`；如注入了 `FileCache` 走缓存。
+
+## T5: 实现 WriteFile 工具
+- 影响文件: `RooCode/tools/write_file.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/write_file.py:14-16` 定义 `Params(file_path, content)`；
+ - `RooCode/tools/write_file.py:19-37` 实现 `WriteFile`：`category="write"`；写前 `path.parent.mkdir(parents=True, exist_ok=True)`；写入后 `FileCache.invalidate`；成功输出 `Successfully wrote to <path>`。
+
+## T6: 实现 EditFile 工具
+- 影响文件: `RooCode/tools/edit_file.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/edit_file.py:14-17` 定义 `Params(file_path, old_string, new_string)`；
+ - `RooCode/tools/edit_file.py:20-56` 实现 `EditFile`：`category="write"`；唯一性校验三分支：`count == 0` → `old_string not found`，`count > 1` → `found N times, must be unique`，`count == 1` → `content.replace(..., 1)` 写回；命中 `FileCache.invalidate`。
+
+## T7: 实现 Bash 工具
+- 影响文件: `RooCode/tools/bash.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/bash.py:9` 定义 `MAX_TIMEOUT = 600`；
+ - `RooCode/tools/bash.py:12-14` 定义 `Params(command, timeout=120)`；
+ - `RooCode/tools/bash.py:17-49` 实现 `Bash`：`category="command"`；`asyncio.create_subprocess_shell` + `asyncio.wait_for(timeout=min(params.timeout, MAX_TIMEOUT))`；输出含 `STDOUT:` / `STDERR:` 两段或 `(no output)`；超时输出 `Error: command timed out after Ns`；`is_error = (returncode != 0)`。
+
+## T8: 实现 Glob 工具
+- 影响文件: `RooCode/tools/glob.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/glob.py:10-12` 定义 `Params(pattern, path=".")`；
+ - `RooCode/tools/glob.py:15-38` 实现 `Glob`：`is_concurrency_safe=True`；`base.glob(params.pattern)` + 过滤 `SKIP_DIRS` + 仅文件 + 字典序输出相对路径；空结果输出 `No files matched the pattern.`。
+
+## T9: 实现 Grep 工具
+- 影响文件: `RooCode/tools/grep.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/grep.py:11-14` 定义 `Params(pattern, path=".", include="")`；
+ - `RooCode/tools/grep.py:17-55` 实现 `Grep`：`is_concurrency_safe=True`；`re.compile` 捕获 `re.error`；`include` 拼成 `**/<include>` glob；逐行 `regex.search` 后输出 `f"{rel}:{line_num}:{line}"`；跳过 `SKIP_DIRS` 与无法读取的文件；空结果输出 `No matches found.`。
+
+## T10: 实现 ToolSearch 工具与 deferred 协议
+- 影响文件: `RooCode/tools/impl/__init__.py`、`RooCode/tools/impl/tool_search.py`
+- 依赖任务: T3
+- 完成标准:
+ - `RooCode/tools/impl/tool_search.py:14-16` 定义 `ToolSearchParams(query, max_results=5)`；
+ - `RooCode/tools/impl/tool_search.py:19-46` 定义 `ToolSearchTool`：持有 `registry` / `protocol`；自定义 `get_schema()` 以 strip title；`should_defer = False`（自身从不 defer）；
+ - `RooCode/tools/impl/tool_search.py:48-80` 实现 `execute`：`select:` 前缀走 `find_deferred_by_names`，否则走 `search_deferred`；未命中返回 `No matching deferred tools for "<q>". Available: <names>`；命中后逐个 `registry.mark_discovered(s["name"])`，输出 `Found N tool(s)...` + JSON 序列化的 schema。
+
+## T11: 实现 AskUserQuestion 工具
+- 影响文件: `RooCode/tools/ask_user.py`
+- 依赖任务: T1
+- 完成标准:
+ - `RooCode/tools/ask_user.py:11-18` 定义 `QuestionItem(type, name, message, options)`；
+ - `RooCode/tools/ask_user.py:21-24` 定义 `AskUserParams(questions: list[QuestionItem])`；
+ - `RooCode/tools/ask_user.py:27-34` 定义 `AskUserEvent(questions, future)`；
+ - `RooCode/tools/ask_user.py:37-75` 实现 `AskUserTool`：`should_defer = True`、`is_system_tool = True`；`execute` 创建 `asyncio.Future`、写 `self._pending_event`、`asyncio.wait_for(future, timeout=300)`；超时返回 `User did not respond within 5 minutes`；最终输出 `{q.name}: {answer}` 多行。
+
+## T12: 拼装 `create_default_registry`
+- 影响文件: `RooCode/tools/__init__.py`
+- 依赖任务: T4, T5, T6, T7, T8, T9
+- 完成标准: `RooCode/tools/__init__.py:126-144` 实现 `create_default_registry(file_cache=None) -> ToolRegistry`：在函数体内 lazy import 6 个工具类，逐个 `registry.register(...)`，ReadFile / WriteFile / EditFile 传入 `file_cache`。
+
+## T13: 接入主流程
+- 影响文件: `RooCode/app.py`、`RooCode/agent.py`
+- 依赖任务: T10, T11, T12
+- 完成标准:
+ - `RooCode/app.py:77` `from RooCode.tools import ToolRegistry, create_default_registry`；
+ - `RooCode/app.py:535` `self.registry: ToolRegistry = create_default_registry(file_cache=self.file_cache)`；
+ - `RooCode/app.py:644-645` `self.registry.register(ToolSearchTool(self.registry, protocol=provider.protocol))`；
+ - `RooCode/app.py:647` `self.registry.register(AskUserTool())`；
+ - `RooCode/agent.py:33` `from RooCode.tools import ToolRegistry`；
+ - `RooCode/agent.py:218-232` `partition_tool_calls` 用 `tool.is_concurrency_safe` 分批；
+ - `RooCode/agent.py:500` `tools = self.registry.get_all_schemas(self.protocol)` 取 schema；
+ - `RooCode/agent.py:491` `deferred_names = self.registry.get_deferred_tool_names()` 拼 system reminder；
+ - `RooCode/agent.py:745` `tool = self.registry.get(tc.tool_name)`；
+ - `RooCode/agent.py:767` `params = tool.params_model.model_validate(tc.arguments)` + `result = await tool.execute(params)`。
+
+## T14: 端到端验证
+- 影响文件: 无（仅运行验证）
+- 依赖任务: T13
+- 完成标准:
+ - `python -m compileall RooCode` 通过；
+ - `ruff check RooCode/tools/` 无报错；
+ - `pytest tests/test_tool_search.py -q` 全部通过；
+ - `pytest tests/test_agent.py::test_single_step_tool_call tests/test_agent.py::test_multi_step_autonomous -q` 通过（用 `create_default_registry()` + MockLLMClient 跑 ReadFile/WriteFile 端到端）；
+ - 在 TUI 输入 `请读取 README.md 并告诉我前 5 行`，Agent 会调用 `ReadFile`，对话区返回带行号的文本（如 `1\t# RooCode`）；
+ - 在 TUI 输入 `跑一下 ls -la`，Agent 会调用 `Bash`，对话区输出含 `STDOUT:` 段；
+ - 留存证据: 任一后续章节（ch04-ch15）能正常工作本身就说明工具系统接通。
+
+## 进度
+- [ ] T1
+- [ ] T2
+- [ ] T3
+- [ ] T4
+- [ ] T5
+- [ ] T6
+- [ ] T7
+- [ ] T8
+- [ ] T9
+- [ ] T10
+- [ ] T11
+- [ ] T12
+- [ ] T13
+- [ ] T14

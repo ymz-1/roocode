@@ -1,0 +1,247 @@
+# ch04: Agent Loop Spec
+
+## 1. 背景
+
+LLM 单次回复无法完成完整软件任务，必须把「调模型 → 拿工具调用 → 跑工具 → 把结果回灌」组成 ReAct 循环反复运行，直到模型不再请求工具。没有这层 Agent Loop，工具系统（ch03）与后续模块（ch05~ch15）都失去挂载点；流式 token、思考块、token 配额、用户中断、Plan Mode、HITL 权限请求都只能停留在工具层，无法上浮到 Textual 终端 UI。本章把这条循环、配套事件流、Plan Mode 状态与 max_tokens 升档串到 `RooCode/agent.py` 一个文件内。
+
+## 2. 目标
+
+对外提供 `RooCode.agent.Agent`：调用者构造好 `LLMClient`、`ToolRegistry`、（可选）`PermissionChecker` / `HookEngine` / `MemoryManager` 后，调一次 `async for event in agent.run(conversation)` 即可拿到 `AgentEvent` 异步流；Textual UI 只负责把事件 fan-out 到屏幕，剩下的工具分发、流式拼接、批次并发、Plan Mode reminder 注入、max_tokens 恢复、压缩通知全部由 Agent 在协程内串好。Plan Mode 通过 `PermissionMode.PLAN` 切换；plan 文件路径由 `Agent._get_plan_path` 进程内单例懒加载；团队任务工具由 `RooCode/tools/task_*.py` 提供并通过 `TeamManager` 注册。
+
+## 3. 功能需求
+
+- F1: `Agent.run(conversation)` 是 `async def ... -> AsyncIterator[AgentEvent]`（`RooCode/agent.py:397`）；调用方用 `async for` 消费事件，循环结束生成器自然终止。
+- F2: 每轮迭代先调 `_consume_mailbox` 拉团队消息，再走 `apply_tool_result_budget`（Layer 1 持久化超长结果）与 `auto_compact`（Layer 2 触发压缩），压缩成功时回送 `CompactNotification` 并重注入环境上下文 / 长记忆。
+- F3: 通过 `LLMClient.stream(conversation, system, tools)` 拉取 `StreamEvent`，由 `StreamCollector.consume`（`RooCode/agent.py:178`）转成 `StreamText` / `ThinkingText` / `ToolUseEvent`；`ThinkingComplete` 累积进 `LLMResponse.thinking_blocks`；`StreamEnd` 记录 `stop_reason` / `input_tokens` / `output_tokens`。
+- F4: 工具调用按 `partition_tool_calls` 切分批次（`RooCode/agent.py:218`）；`is_concurrency_safe=True` 的相邻工具进入同一并发批，剩余工具单独成批；并发批用 `asyncio.gather` 跑，串行批逐个 `_execute_tool` 处理 HITL；本轮结束统一 `add_tool_results_message` 回灌。
+- F5: 主循环终止条件：本轮无 `tool_calls` → 追加 assistant 消息并 `yield LoopComplete`；连续 3 次 `consecutive_unknown` → `yield ErrorEvent` 退出；`asyncio.CancelledError` → 协程被取消时自然终止；超过 `max_iterations`（默认 50）→ `yield ErrorEvent`。
+- F6: 处理 `stop_reason == "max_tokens"`：首次升档调 `client.set_max_output_tokens(MAX_TOKENS_CEILING)`（64000）并把已生成文本作为 assistant 消息追加，再注入 resume 指令；后续最多 `MAX_OUTPUT_TOKENS_RECOVERIES`（3）次恢复轮；超出仍未完成则继续走主循环逻辑。每次升档 / 恢复都 `yield RetryEvent(reason=...)`。
+- F7: 流式异常处理：底层 `LLMClient.stream` 抛错时由调用方协程冒泡（`asyncio.CancelledError` 直接退出）；压缩内部错误 `auto_compact` 返回 `str` 时由主循环 `yield ErrorEvent`；当前实现暂未引入独立的 `ContextTooLongError` / `RateLimitError` 重试分支（与 Go `handleStreamError` 的差异点）。
+- F8: 权限交互：`_execute_tool`（`RooCode/agent.py:788`）调 `permission_checker.check`，`deny` → 返回错误结果；`ask` → `yield PermissionRequest`（带 `asyncio.Future`），UI 端 `set_result` 把 `PermissionResponse.ALLOW / DENY / ALLOW_ALWAYS` 回填；`ALLOW_ALWAYS` 时调 `rule_engine.append_local_rule` 写入 `{tool}(content*)` 规则。
+- F9: 工具执行包夹 Hooks：执行前走 `hook_engine.run_pre_tool_hooks`（可阻断，返回拒绝即直接当错误结果回灌）；执行后走 `run_hooks("post_tool_use", ctx)`（不阻断）；`_infer_file_path` 从 `args["file_path"]` / `args["path"]` 提取代表性路径供 hook 匹配。
+- F10: 工具集动态裁剪：`Agent.coordinator_mode` 字段使 `build_system_prompt` 切到 coordinator 版；`ToolRegistry.is_enabled` 在 `_execute_tool` / `partition_tool_calls` 两处过滤；`registry.get_deferred_tool_names()` 写入 system reminder 让模型按需 `ToolSearch` 加载。
+- F11: Plan Mode 文件状态：`Agent._get_plan_path`（`RooCode/agent.py:334`）懒生成单例路径，用 24 词形容词 + 24 词名词 + `MMDD-HHMM` 时间戳拼出可读 slug，落到 `<work_dir>/.RooCode/plans/<slug>.md`；进入 Plan 模式每轮调 `build_plan_mode_reminder(plan_path, plan_exists, iteration)` 注入提醒。
+- F12: 团队协作任务工具：`RooCode/tools/task_create.py` / `task_get.py` / `task_list.py` / `task_update.py` 实现 `TaskCreate` / `TaskGet` / `TaskList` / `TaskUpdate` 四个 Tool；持久化交给 `TeamManager.get_task_store()`，支持 `blocks` / `blocked_by` 依赖关系；与 Go 版本的 `internal/todo` 单进程任务不同，Python 版任务以「跨智能体共享任务板」为定位。
+
+## 4. 非功能需求
+
+- N1: 工具并发安全：`Tool.is_concurrency_safe` 字段决定能否进入同一并发批；`partition_tool_calls` 顺序扫描调用并把连续的安全工具聚为一批，写工具与命令工具单独成批，保证串行语义。
+- N2: 事件流式产出：`run` 是异步生成器，事件随 `yield` 直接传给消费者，不引入显式队列；UI 端用 `async for` 即可背压式消费，无需手动配 buffer。
+- N3: 工具结果回灌前由 `_maybe_persist_or_truncate`（`RooCode/agent.py:1105`）按 `SINGLE_RESULT_CHAR_LIMIT` 决定是否持久化到 session 目录并改成预览，剩余按 `MAX_OUTPUT_CHARS` 截断追加 `… (output truncated)`，防止单工具结果撑爆下一轮上下文。
+- N4: 工具参数代表性路径：`_infer_file_path` 只取 `file_path` / `path` 两个 schema 字段（与 Go 的 `file_path → path → pattern → target` 顺序不同，Python 实现更精简，仅用于 hook 匹配）。
+- N5: Plan slug 必须可读：`_ADJECTIVES` 24 词 + `_NOUNS` 24 词 + 时间戳，避免纯数字命名，便于人眼区分 `.RooCode/plans/` 下多个历史 plan。
+
+## 5. 设计概要
+
+- 核心数据结构:
+  - `Agent`（`RooCode/agent.py:284`）：`client`/`registry`/`protocol`/`work_dir`/`max_iterations`/`permission_checker`/`permission_mode`/`context_window`/`session_dir`/`compact_breaker`/`instructions_content`/`memory_manager`/`hook_engine`/`active_skills`/`coordinator_mode`/`team_name`/`_team_manager`/`_plan_path_cache` 等字段。
+  - `AgentEvent` 类型联合（`RooCode/agent.py:138-153`）：`StreamText` / `ThinkingText` / `RetryEvent` / `ToolUseEvent` / `ToolResultEvent` / `TurnComplete` / `LoopComplete` / `UsageEvent` / `ErrorEvent` / `PermissionRequest` / `CompactNotification` / `HookEvent`，每个都是独立 `@dataclass`。
+  - `PermissionResponse(Enum)`：`ALLOW` / `DENY` / `ALLOW_ALWAYS`（`RooCode/agent.py:125`）。
+  - `StreamCollector` / `LLMResponse` / `ThinkingBlock`（`RooCode/agent.py:158-211`）：把底层 `StreamEvent` 折叠成一轮完整响应。
+  - `ToolBatch` / `partition_tool_calls`（`RooCode/agent.py:213-234`）：把工具调用切成并发批 + 串行批。
+  - `StreamingExecutor`（`RooCode/agent.py:247-280`）：保留并发任务编号排序后 gather 收集，目前 `run` 主路径主要走 `_execute_batch_parallel`，`StreamingExecutor` 给 SubAgent / Teams 复用。
+- 主流程（一次迭代）:
+  1. `iteration += 1`，超过 `max_iterations` 直接 `yield ErrorEvent` 退出；
+  2. `_consume_mailbox` 拉团队邮箱消息；
+  3. 走 Layer 1 / Layer 2 压缩，压缩后回送 `CompactNotification` 并重注入环境与长记忆；
+  4. `plan_mode` 时通过 `build_plan_mode_reminder` 注入 reminder；
+  5. 把 hook 拉出的 prompt 段拼到 `build_system_prompt`；
+  6. `registry.get_all_schemas(protocol)` 取工具 schema；
+  7. `client.stream(...)` 配合 `StreamCollector.consume` 把流式事件转 `AgentEvent`；
+  8. 累计 token usage 并 `yield UsageEvent`；
+  9. `stop_reason == "max_tokens"` 走升档 + 恢复轮；
+  10. 无 `tool_calls` → 追加 assistant 消息、按周期触发记忆抽取、`yield LoopComplete` 退出；
+  11. 有 `tool_calls` → 落 assistant 消息、按批次并发 / 串行执行、把 `ToolResultBlock` 收齐回灌、`yield TurnComplete`。
+- 调用链:
+  - 用户输入 → `RooCodeApp.send_user_message`（`RooCode/app.py:840`）→ `asyncio.create_task(_send_message)` → `agent.run` async for → 各 `isinstance(event, ...)` 分支渲染 Textual widget。
+  - `/plan` → `RooCode/commands/handlers/plan.py:handle_plan` → `RooCodeApp.set_plan_mode(True)` → `agent.set_permission_mode(PermissionMode.PLAN)` → 下一轮注入 reminder。
+  - `/do` → `RooCode/commands/handlers/do.py:handle_do` → `RooCodeApp.set_plan_mode(False)` → 恢复 `PermissionMode.DEFAULT`。
+  - HITL → `_execute_tool` `yield PermissionRequest(future=...)` → UI `_handle_permission_request` 把用户选择 `future.set_result(...)` 回填。
+- 与其他模块的交互:
+  - 依赖 `RooCode.client`（LLMClient）、`RooCode.conversation`（`ConversationManager` / `ToolUseBlock` / `ToolResultBlock`）、`RooCode.context`（auto_compact / 预算）、`RooCode.permissions`、`RooCode.hooks`、`RooCode.prompts`（plan reminder / system prompt）、`RooCode.memory.auto_memory`、`RooCode.tools`。
+  - 被 `RooCode/app.py`（Textual TUI）、`RooCode/agents/fork.py`（SubAgent fork）、`RooCode/teams/inprocess.py`（in-process teammate）调用。
+
+## 6. Out of Scope
+
+- 本章不实现 SubAgent / Fork（属 ch13）；`Agent.run` 只跑一个智能体，多智能体由 `RooCode/agents/fork.py` 单独承担。
+- 本章不实现 Worktree 隔离（属 ch14）；Plan 文件直接落 `work_dir/.RooCode/plans`。
+- Plan Mode 的 Reentry / Exit Reminder 文本目前仅有 `_PLAN_MODE_FULL_REMINDER` / `_PLAN_MODE_SPARSE_REMINDER` 两种；后续轮次的退出 / 重入提醒文本属未来增强。
+- 团队共享任务 `TaskCreate/TaskGet/TaskList/TaskUpdate` 的依赖图渲染（`blocks` / `blocked_by`）不在本章 UI 范围内。
+- 除 `max_tokens` 以外的其他 `stop_reason`（`pause_turn` / `refusal`）当前实现未单独分支。
+- `ContextTooLongError` / `RateLimitError` 的独立重试路径暂未引入（与 Go 版差异点，留给后续 PR）。
+
+## 7. 完成定义
+
+见 [checklist.md](checklist.md)，所有条目勾上即完成。
+
+
+
+# ch04: Agent Loop Tasks
+
+> 任务粒度: 每个任务可在一次会话内完成，可独立交付。本章为验收，所有任务已经在 `origin/python` 分支落地，逐项标注真实文件 / 类 / 行号。
+
+## T1: 定义 AgentEvent 事件家族（dataclass union）
+
+- 影响文件: `RooCode/agent.py:55-153`
+- 依赖任务: 无
+- 完成标准: `StreamText` / `ThinkingText` / `RetryEvent` / `ToolUseEvent` / `ToolResultEvent` / `TurnComplete` / `LoopComplete` / `UsageEvent` / `ErrorEvent` / `CompactNotification` / `HookEvent` 共 11 个 `@dataclass`，加上 `PermissionResponse(Enum)` 三态（`ALLOW` / `DENY` / `ALLOW_ALWAYS`，agent.py:125）和 `PermissionRequest` dataclass（含 `asyncio.Future`）共 12 个事件类型；`AgentEvent = StreamText | ThinkingText | ...` 类型联合在 agent.py:138-153 定义。
+
+## T2: 实现 Agent 类与构造器
+
+- 影响文件: `RooCode/agent.py:284-327`
+- 依赖任务: T1
+- 完成标准: `Agent.__init__` 接受 `client` / `registry` / `protocol` / `work_dir=".";` / `max_iterations=50` / `permission_checker=None` / `context_window=200_000` / `instructions_content=""` / `memory_manager=None` / `hook_engine=None`；初始化时拉取 `permission_checker.mode` 同步 `permission_mode`、`ensure_session_dir(work_dir)` 准备会话目录、`CompactCircuitBreaker()` 注入压缩熔断、`agent_id = uuid.uuid4().hex[:12]`；附带 `coordinator_mode` / `team_name` / `_team_manager` 三字段挂在团队 / 协调器场景。
+
+## T3: 实现 run 主循环（async generator）
+
+- 影响文件: `RooCode/agent.py:397-716`
+- 依赖任务: T1, T2
+- 完成标准: `async def run(self, conversation) -> AsyncIterator[AgentEvent]`；进入前注入 environment context + long-term memory；`while True` 跑迭代；每轮先 `_consume_mailbox`，再 `apply_tool_result_budget` + `auto_compact`（CompactEvent → `yield CompactNotification`）；调 `build_system_prompt` 拼系统提示；Plan Mode 时调 `build_plan_mode_reminder` 注入；调 `client.stream` + `StreamCollector.consume` 把流式事件 `yield` 出去；累计 token 后 `yield UsageEvent`；`stop_reason == "max_tokens"` 走 `MAX_TOKENS_CEILING=64000` / `MAX_OUTPUT_TOKENS_RECOVERIES=3` 升档恢复（agent.py:49-50, 529-559）；无工具调用 → `yield LoopComplete` 退出；连续 3 次 unknown → `yield ErrorEvent` 退出；有工具调用 → 按 `partition_tool_calls` 切批执行，最后 `add_tool_results_message` + `yield TurnComplete`。
+
+## T4: 实现 StreamCollector 与 LLMResponse
+
+- 影响文件: `RooCode/agent.py:158-211`
+- 依赖任务: T1
+- 完成标准: `StreamCollector.consume(stream)` 为 `async generator`；遇 `TextDelta` 追加 `LLMResponse.text` 并 `yield StreamText`；遇 `ThinkingDelta` `yield ThinkingText`；遇 `ThinkingComplete` 累加 `ThinkingBlock(thinking, signature)`；遇 `ToolCallComplete` 累加 `LLMResponse.tool_calls` 并 `yield ToolUseEvent`；遇 `StreamEnd` 写入 `stop_reason` / `input_tokens` / `output_tokens`。
+
+## T5: 实现 partition_tool_calls 工具批次切分
+
+- 影响文件: `RooCode/agent.py:213-234`
+- 依赖任务: T2
+- 完成标准: `partition_tool_calls(tool_calls, registry) -> list[ToolBatch]`；逐个调用判断 `tool.is_concurrency_safe and registry.is_enabled(name)`；若为安全且上一批 `concurrent=True` 则归入同批，否则新开 `ToolBatch(concurrent=safe, calls=[tc])`；`test_partition_tool_calls`（`tests/test_agent.py`）覆盖 5 个调用→3 批的切分。
+
+## T6: 实现 StreamingExecutor 并发收集器
+
+- 影响文件: `RooCode/agent.py:247-280`
+- 依赖任务: T2
+- 完成标准: `StreamingExecutor.submit(coro)` 用 `asyncio.create_task` 起协程并按 `_order` 编号；`collect_results()` 按编号排序后 `asyncio.gather(..., return_exceptions=True)`，遇 `Exception` 包装成 `_ToolExecResult(is_error=True)` 不中断主流程；供 SubAgent / Teams 在流式阶段就启动工具时复用。
+
+## T7: 实现 _execute_batch_parallel 并发批执行
+
+- 影响文件: `RooCode/agent.py:782-786`
+- 依赖任务: T5, T6
+- 完成标准: `_execute_batch_parallel(calls)` 对每个 `ToolCallComplete` 调 `_execute_single_tool_direct`，再 `asyncio.gather` 并发；返回 `list[_ToolExecResult]`，主循环负责把每个结果做 `_maybe_persist_or_truncate` 后写入 `tool_results`，同时 `yield ToolResultEvent`。
+
+## T8: 实现 _execute_tool 串行批 / HITL 路径
+
+- 影响文件: `RooCode/agent.py:788-867`
+- 依赖任务: T2, T6
+- 完成标准: `_execute_tool(tc)` 为 `async generator`，依次处理 unknown tool / disabled / `permission_checker.check` 三态：`deny` → 错误结果；`ask` → `yield PermissionRequest(future=loop.create_future())` 等 UI 把 `future.set_result(...)` 回填；`ALLOW_ALWAYS` 时调 `rule_engine.append_local_rule(Rule(tool, pattern=content[:60]+"*", "allow"))` 持久化；`pydantic.ValidationError` 拿 `Parameter validation error` 结果；其他异常拿 `Tool execution error`；产出 `(ToolResult, elapsed, is_unknown)` 三元组。
+
+## T9: 实现 Hook 前后包夹
+
+- 影响文件: `RooCode/agent.py:371-395`、`RooCode/agent.py:603-685`
+- 依赖任务: T8
+- 完成标准: `_build_hook_context(event, **kwargs)` 拼 `HookContext`；`_infer_file_path(args)` 取 `file_path` 或 `path`；`_drain_hook_events()` 把 `HookEngine.drain_notifications()` 转 `HookEvent` `yield` 出去；主循环在 `session_start` / `turn_start` / `pre_send` / `post_receive` / `pre_tool_use`（可阻断，返回 `Hook rejected: {reason}` 错误结果）/ `post_tool_use` / `turn_end` / `session_end` 共 8 个事件点插入 hook 执行。
+
+## T10: 实现 plan_path 单例与 Plan Mode reminder
+
+- 影响文件: `RooCode/agent.py:329-355`、`RooCode/prompts.py:158-237`
+- 依赖任务: 无
+- 完成标准: `Agent._get_plan_path` 用 `random.choice(_ADJECTIVES) + "-" + random.choice(_NOUNS) + "-" + datetime.now().strftime("%m%d-%H%M")` 生成 slug，落到 `work_dir/.RooCode/plans/<slug>.md`，首次调用 `mkdir(parents=True, exist_ok=True)` 并缓存到 `_plan_path_cache`；`build_plan_mode_reminder(plan_path, plan_exists, iteration)`（prompts.py:203）在 `iteration==1` 给完整 reminder，按 `_REMINDER_INTERVAL=5` 周期再发完整版，间隔轮次发 sparse reminder；`Agent.set_permission_mode(mode)` 同时更新 `permission_checker.mode`。
+
+## T11: 实现团队任务四工具
+
+- 影响文件: `RooCode/tools/task_create.py`、`task_get.py`、`task_list.py`、`task_update.py`
+- 依赖任务: 无
+- 完成标准: 四个 Tool 类（`TaskCreateTool` / `TaskGetTool` / `TaskListTool` / `TaskUpdateTool`）皆继承 `Tool`，定义 `name` / `description` / `params_model` / `category` / `is_concurrency_safe=True`；构造函数注入 `team_manager: TeamManager` 与 `team_name`；`execute` 走 `team_manager.get_task_store(team_name)` 拿 `TaskStore` 后调 `create/get/list_tasks/update`；`TaskUpdate` 校验 `VALID_STATUSES = {"pending","in_progress","completed","blocked"}`；`TaskList` 输出按状态 icon `○◐●✕` 渲染。
+
+## T12: 实现 _maybe_persist_or_truncate 工具结果整形
+
+- 影响文件: `RooCode/agent.py:1105-1117`
+- 依赖任务: T2
+- 完成标准: 工具输出长度超 `SINGLE_RESULT_CHAR_LIMIT` 时调 `persist_tool_result` 落到 session 目录、返回 `make_persisted_preview`；超 `MAX_OUTPUT_CHARS` 时直接截断追加 `… (output truncated)`；其他情况原样返回。
+
+## T13: 接入主流程（Textual TUI）
+
+- 影响文件: `RooCode/app.py:649`（构造 `Agent`）、`RooCode/app.py:850-855`（`set_plan_mode`）、`RooCode/app.py:1085`（`async for event in agent.run`）、`RooCode/app.py:1099-1230`（事件分发）、`RooCode/commands/handlers/plan.py`、`RooCode/commands/handlers/do.py`
+- 依赖任务: T1~T12
+- 完成标准: 用户进入聊天后 `RooCodeApp` 构造 `Agent` 并装好 `permission_checker` / `memory_manager` / `hook_engine`；`send_user_message` 调 `asyncio.create_task(self._send_message(text))`；`_send_message` 用 `async for event in self.agent.run(self.conversation)` 消费事件，按 `isinstance` 分别渲染 `StreamText` / `ThinkingText` / `ToolUseEvent` / `ToolResultEvent` / `TurnComplete` / `LoopComplete` / `UsageEvent` / `HookEvent` / `CompactNotification` / `ErrorEvent` / `PermissionRequest` / `RetryEvent`；`/plan` 命令切 `PermissionMode.PLAN`，`/do` 切 `PermissionMode.DEFAULT`。
+
+## T14: 端到端验证
+
+- 影响文件: 无（仅运行验证）
+- 依赖任务: T13
+- 完成标准:
+  - `python -m compileall RooCode` 通过（语法 / 导入正确）。
+  - `ruff check RooCode tests` 无 error。
+  - `pytest tests/test_agent.py -q` 通过：覆盖 `test_single_step_tool_call`、`test_multi_step_autonomous`、`test_stop_end_turn`、`test_stop_max_iterations`、`test_stop_cancel`、`test_stop_consecutive_unknown_tools`、`test_message_splicing`、`test_concurrent_batch_execution`、`test_token_usage_accumulates`、`test_plan_mode`、`test_plan_mode_denied_tool_returns_error`、`test_partition_tool_calls`、`test_system_prompt_normal`、`test_system_prompt_plan`、`test_plan_mode_sparse_reminder`、`test_environment_context` 共 16 个测试用例（tests/test_agent.py）。
+  - 在 Textual 界面输入 `hello` 看到 `StreamText` 流式渲染与 `LoopComplete` 终止；输入 `/plan` 看到 plan reminder 注入并禁止写工具。
+
+## 进度
+
+- [ ] T1 AgentEvent 11 dataclass + Enum + 联合类型
+- [ ] T2 Agent.__init__
+- [ ] T3 Agent.run 主循环
+- [ ] T4 StreamCollector
+- [ ] T5 partition_tool_calls
+- [ ] T6 StreamingExecutor
+- [ ] T7 _execute_batch_parallel
+- [ ] T8 _execute_tool（HITL / 权限）
+- [ ] T9 Hook 包夹
+- [ ] T10 plan_path 单例 + build_plan_mode_reminder
+- [ ] T11 TaskCreate/Get/List/Update 四工具
+- [ ] T12 _maybe_persist_or_truncate
+- [ ] T13 Textual TUI 接入
+- [ ] T14 端到端验证（compileall + ruff + pytest + 手工 plan 模式）
+
+
+
+# ch04: Agent Loop Checklist
+
+> 所有条目必须可勾选、可观测。验收方式写在每项后面的括号里。
+
+## 1. 实现完整性
+
+- [ ] 类 `Agent` 在 `RooCode/agent.py:284`，字段含 `client` / `registry` / `protocol` / `work_dir` / `max_iterations` / `permission_checker` / `permission_mode` / `context_window` / `session_dir` / `compact_breaker` / `instructions_content` / `memory_manager` / `hook_engine` / `coordinator_mode` / `team_name` / `_plan_path_cache`（`grep -n "class Agent:" RooCode/agent.py`）
+- [ ] 12 个 AgentEvent 类型 + `PermissionResponse(Enum)` 在 `RooCode/agent.py:55-153`：`StreamText` / `ThinkingText` / `RetryEvent` / `ToolUseEvent` / `ToolResultEvent` / `TurnComplete` / `LoopComplete` / `UsageEvent` / `ErrorEvent` / `CompactNotification` / `HookEvent` / `PermissionRequest`（`grep -nE "^@dataclass|^class [A-Z]" RooCode/agent.py` 至少返回 12 条）
+- [ ] 方法 `Agent.run` 在 `RooCode/agent.py:397` 实现，签名 `async def run(self, conversation) -> AsyncIterator[AgentEvent]`（`grep -n "async def run" RooCode/agent.py`）
+- [ ] 常量 `MAX_TOKENS_CEILING=64000` 与 `MAX_OUTPUT_TOKENS_RECOVERIES=3` 在 `RooCode/agent.py:49-50`，`MEMORY_EXTRACTION_INTERVAL=5` 在 agent.py:48（`grep -nE "MAX_TOKENS_CEILING|MAX_OUTPUT_TOKENS_RECOVERIES|MEMORY_EXTRACTION_INTERVAL" RooCode/agent.py`）
+- [ ] `StreamCollector.consume` 在 `RooCode/agent.py:178`，处理 `TextDelta` / `ThinkingDelta` / `ThinkingComplete` / `ToolCallComplete` / `StreamEnd` 五类事件（`grep -n "isinstance(event," RooCode/agent.py | head`）
+- [ ] `partition_tool_calls` 在 `RooCode/agent.py:218`，`ToolBatch` 在 agent.py:213，安全调用合并到同一并发批的逻辑实现完整
+- [ ] `StreamingExecutor.submit / collect_results` 在 `RooCode/agent.py:247-280`，使用 `asyncio.create_task` + `asyncio.gather(..., return_exceptions=True)`
+- [ ] `_execute_tool` 在 `RooCode/agent.py:788`，处理 unknown tool / disabled / permission deny / permission ask（`PermissionRequest` 带 `asyncio.Future`）/ `ALLOW_ALWAYS` 写规则 5 个分支
+- [ ] `_execute_batch_parallel` 在 `RooCode/agent.py:782`，`_execute_single_tool_direct` 在 agent.py:742
+- [ ] `_maybe_persist_or_truncate` 在 `RooCode/agent.py:1105`，按 `SINGLE_RESULT_CHAR_LIMIT` / `MAX_OUTPUT_CHARS` 分支
+- [ ] `Agent._get_plan_path` 在 `RooCode/agent.py:334`，使用 `_ADJECTIVES`(24) + `_NOUNS`(24) + `MMDD-HHMM` 拼 slug，`_plan_path_cache` 单例
+- [ ] `build_plan_mode_reminder` 在 `RooCode/prompts.py:203`，`_REMINDER_INTERVAL=5`，`iteration==1` 给完整 reminder（`grep -n "_REMINDER_INTERVAL" RooCode/prompts.py`）
+- [ ] 任务模型与四工具：`TaskCreateTool` / `TaskGetTool` / `TaskListTool` / `TaskUpdateTool` 在 `RooCode/tools/task_create.py`、`task_get.py`、`task_list.py`、`task_update.py`，皆继承 `Tool` 且 `is_concurrency_safe = True`
+- [ ] 工具结果回灌：`_infer_file_path` 在 `RooCode/agent.py:381` 按 `file_path → path` 顺序查找
+
+## 2. 接入完整性（杜绝死代码）
+
+- [ ] `grep -n "Agent(" RooCode/app.py` 显示 `RooCode/app.py:649` 构造 Agent 时传入 `client` / `registry` / `protocol` / `work_dir` / `permission_checker` / `context_window` / `instructions_content` / `memory_manager` / `hook_engine`
+- [ ] `grep -n "self.agent.run" RooCode/app.py` 至少 1 处（`RooCode/app.py:1085` 的 `async for event in self.agent.run(self.conversation)`）
+- [ ] `grep -rn "build_plan_mode_reminder" RooCode/` 至少 2 处调用方：`RooCode/agent.py:475` 与 `tests/test_agent.py`
+- [ ] `grep -rn "set_permission_mode\|set_plan_mode" RooCode/` 调用链：`RooCode/commands/handlers/plan.py` → `RooCodeApp.set_plan_mode`（`RooCode/app.py:850`）→ `agent.set_permission_mode(PermissionMode.PLAN)`（`RooCode/agent.py:352`）
+- [ ] `grep -rn "TaskCreateTool\|TaskGetTool\|TaskListTool\|TaskUpdateTool" RooCode/` 四个工具在团队注册路径上被引用（团队场景由 `TeamManager` 注册到 Registry）
+- [ ] `grep -n "permission_checker" RooCode/app.py` 在 TUI 构造 Agent 时使用（`RooCode/app.py:654`）
+- [ ] `Agent.coordinator_mode` 在 TUI 协调器路径上设值，`build_system_prompt` 据此切到 coordinator 系统提示
+- [ ] `Agent.hook_engine` 在 `RooCode/app.py:658` 注入 `HookEngine`，主循环 8 个 hook 事件点（session_start / turn_start / pre_send / post_receive / pre_tool_use / post_tool_use / turn_end / session_end）皆有触发
+- [ ] `_handle_permission_request` 在 `RooCode/app.py` 监听 `PermissionRequest` 事件，把用户选择 `future.set_result(PermissionResponse.X)` 回填
+- [ ] `RetryEvent` 在 `RooCode/app.py:1119` 渲染为 `↻ Retrying: ...` 系统消息
+
+## 3. 编译与测试
+
+- [ ] `python -m compileall RooCode` 通过，无语法 / 导入错误
+- [ ] `ruff check RooCode tests` 无 error
+- [ ] `pytest tests/test_agent.py -q` 16 个测试用例全部通过：
+  - `test_single_step_tool_call`、`test_multi_step_autonomous`、`test_stop_end_turn`
+  - `test_stop_max_iterations`、`test_stop_cancel`、`test_stop_consecutive_unknown_tools`
+  - `test_message_splicing`、`test_concurrent_batch_execution`、`test_token_usage_accumulates`
+  - `test_plan_mode`、`test_plan_mode_denied_tool_returns_error`
+  - `test_partition_tool_calls`
+  - `test_system_prompt_normal`、`test_system_prompt_plan`、`test_plan_mode_sparse_reminder`、`test_environment_context`
+
+## 4. 端到端验证
+
+- [ ] Textual 入口：用户在输入框敲普通消息后看到 `StreamText` 渲染、最终 `LoopComplete` 终止 —— 调用链 `RooCodeApp.send_user_message → asyncio.create_task(_send_message) → async for event in self.agent.run(self.conversation) → isinstance 分支`（`RooCode/app.py:840 → :1085 → :1099-1230`）
+- [ ] Plan Mode：输入 `/plan` 走 `handle_plan` → `set_plan_mode(True)` → `agent.set_permission_mode(PermissionMode.PLAN)`，下一轮看到 plan reminder 注入；输入 `/do` 走 `handle_do` → 恢复 `PermissionMode.DEFAULT`（`RooCode/commands/handlers/plan.py` / `do.py`）
+- [ ] HITL 权限：`PermissionRequest` 事件触发时 Textual 渲染权限对话框（`RooCode/permission_dialog.py`），用户选「允许 / 拒绝 / 允许始终」对应 `PermissionResponse.ALLOW` / `DENY` / `ALLOW_ALWAYS`；选 `ALLOW_ALWAYS` 时调 `rule_engine.append_local_rule` 持久化（`RooCode/agent.py:846-851`）
+- [ ] max_tokens 升档：模拟 `stop_reason="max_tokens"` 看到 `RetryEvent(reason="max_tokens escalation")` 与 `client.set_max_output_tokens(64000)`；连续 3 次后停止恢复进入下一轮主流程（`RooCode/agent.py:529-559`）
+- [ ] 留存证据：验收阶段无截图；如需补，可在 Textual 中输入 `hi` 拍照保存 stream 渲染
+
+## 5. 文档
+
+- [ ] spec.md / tasks.md / checklist.md 三件套齐全（`docs/python/ch04/`）
+- [ ] commit 信息标注 `ch04` 与三件套关闭状态（待统一打包提交）

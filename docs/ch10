@@ -1,0 +1,219 @@
+# ch10: Slash Command Spec
+
+## 1. 背景
+
+TUI 需要一种快捷方式让用户在不打扰主对话的前提下触发本地操作（清屏、切换 Plan/Do 模式、查看 token 状态、操作 session 与记忆），以及调用既定 prompt 模板。直接把这些诉求丢给 LLM 既浪费 token，也无法即时改变 UI 状态（清屏、Plan 模式开关、permission 切换都不是 LLM 能完成的）。Slash Command 把所有以 `/` 开头的输入收编成命名空间，统一注册、补全、解析、分发；缺少这层框架，要么 if/elif 散落，要么所有动作走 Agent Loop，体验和成本都不可接受。
+
+## 2. 目标
+
+交付进程内的 `CommandRegistry`，让 TUI 在用户敲 `/<name> [args]` 时按统一签名调起 handler。内置 help / clear / compact / plan / do / session / memory / permission / status / skill / review / tasks / trace / worktree 等核心命令；每个命令声明 `type ∈ {LOCAL, LOCAL_UI, PROMPT}`，框架据此决定走系统消息回显、UI 状态改写，还是把 prompt 当成 user message 投回 Agent。Skill 系统在 provider 就绪后把每个 skill 注册为 `PROMPT` 类型命令；TUI 在输入框响应 `/` 时实时弹补全菜单。
+
+## 3. 功能需求
+
+- F1: `CommandRegistry` 暴露 `register / register_sync / find / list_commands` 四个方法，并维护 alias → canonical name 投射；冲突时抛 `ValueError`。
+- F2: 三类命令类型由 `CommandType` 枚举：`LOCAL`（handler 显示系统消息）、`LOCAL_UI`（handler 改写 UI 状态，例如清屏 / 切 Plan）、`PROMPT`（handler 调用 `ui.send_user_message`，转给 Agent 当用户消息发出）。
+- F3: `parse_command(text)` 把 `/foo bar baz` 拆为 `(name, args, is_command)`：非 `/` 前缀返回 `("", "", False)`；只有 `/` 返回 `("", "", True)`；name 自动小写化。
+- F4: `register_all_commands(registry)` 一次性注册 10 个内置命令（help / compact / clear / plan / do / session / memory / permission / status / skill）；其余命令（review / tasks / trace / worktree）由 app 在依赖就绪后通过工厂函数注册。
+- F5: `complete(registry, prefix)` 接受 `/abc` 形式前缀，遍历所有非 hidden 命令的 name 与 aliases，按字典序返回所有匹配 `"/" + name` 字符串列表。
+- F6: `CommandContext` 是 handler 唯一入参，必须承载 `args / agent / conversation / session / session_manager / memory_manager / ui / config`；`config` 是 dict，托管 registry、skill_loader、skill_executor 等需要回写的闭包钩子。
+- F7: `UIController` 协议固定 `add_system_message / send_user_message / set_plan_mode / get_token_count / refresh_status` 五个方法，handler 只通过它跟 UI 交互。
+- F8: TUI 监听 `/` 前缀输入：`Tab` 触发 `complete` → `CompletionPopup.show`；`Enter` 走 `_dispatch_command` → `parse_command` → `registry.find` → `cmd.handler(ctx)`。
+
+## 4. 非功能需求
+
+- N1: `CommandRegistry.register` 默认禁止冲突，重复 name / alias 抛 `ValueError`；后续 skill 热重载需要先从 `_commands / _alias_map` 主动剔除旧条目。
+- N2: `parse_command` 不能抛异常：空串、`/`、连续空格、前导空格、纯空白都要返回稳定 3 元组。
+- N3: `CommandRegistry` 在异步路径使用 `asyncio.Lock` 保护并发注册（为 skill 热重载预留）。
+- N4: handler 是 `async` 函数，签名只依赖 `CommandContext`；`RooCode.commands` 包不 import TUI 内部模块，反向依赖通过 `config` dict 注入闭包。
+- N5: handler 抛异常时由调用方（`_dispatch_command`）捕获并以系统消息形式反馈，单条命令失败不能把 TUI 拉崩。
+
+## 5. 设计概要
+
+- 核心数据结构：
+  - `RooCode.commands.registry.CommandType`：枚举 `LOCAL / LOCAL_UI / PROMPT`
+  - `RooCode.commands.registry.Command`：name / description / type / handler / aliases / usage / arg_prompt / hidden
+  - `RooCode.commands.registry.CommandRegistry`：`_commands` dict + `_alias_map` dict + `asyncio.Lock`
+  - `RooCode.commands.registry.CommandContext`：args / agent / conversation / session / session_manager / memory_manager / ui / config
+  - `RooCode.commands.registry.UIController`：`Protocol`，规定 5 个 UI 方法
+- 主流程：
+  1. `RooCodeApp.__init__` → `self.command_registry = CommandRegistry()` → `register_all_commands(self.command_registry)` 装 10 个内置命令
+  2. provider 就绪 → 注册 worktree / tasks / trace 等带依赖的命令 → `register_skill_commands` 把 skill catalog 注册为 `PROMPT` 命令
+  3. 用户敲 `/` → `on_chat_input_tab_complete` → `complete(registry, prefix)` → 单命中 inline 填回，多命中弹 `CompletionPopup`
+  4. 用户回车 → `on_chat_input_submitted` → `_dispatch_command(text)` → `parse_command` → `registry.find` → 构造 `CommandContext` → `await cmd.handler(ctx)`
+  5. handler 按 type 行为分化：`LOCAL` 调 `ui.add_system_message`；`LOCAL_UI` 触发 `set_plan_mode` / `clear_chat` / `set_session` 等 UI 副作用；`PROMPT` 调 `ui.send_user_message` 把构造好的 prompt 发回 Agent
+- 调用链（模块层级）：
+  - `/status` → `RooCodeApp._dispatch_command` → `parse_command` → `registry.find("status")` → `handle_status(ctx)` → `ctx.ui.add_system_message`
+  - `/review fix race condition` → 同样路径 → `handle_review` 拼出 `REVIEW_PROMPT + 额外关注` → `ctx.ui.send_user_message` → 进入 Agent Loop
+  - `/<skill_name>` → handler 由 `register_skill_commands.make_handler` 闭包构造 → 调 `SkillExecutor.execute_inline / execute_fork`
+- 与其他模块的交互：
+  - 上行依赖：`RooCodeApp`（注册、补全、分发）、`SkillLoader`（每个 skill 注册成命令）、`WorktreeManager` / `TaskManager` / `TraceManager`（工厂函数注入依赖）
+  - 下行：纯接口包，仅 import `RooCode.conversation` / `RooCode.permissions` / `RooCode.memory.session` 等数据模型；不 import 任何 UI / agent 实现
+
+## 6. Out of Scope
+
+- 命令级权限过滤（命令是否能用由调用方决定，框架不裁剪）
+- 文件式 markdown 命令加载（Python 版尚未实现 `LoadDir` / 三层目录合并，由后续章节追加）
+- 命令链式调用 / 管道（`/a | /b` 不支持）
+- 命令的 fuzzy match（`complete` 只做前缀匹配）
+- markdown 命令的文件 watcher / 热更新
+
+## 7. 完成定义
+
+见 [checklist.md](checklist.md)，所有条目勾上即完成。
+
+
+
+
+# ch10: Slash Command Tasks
+
+## T1: 定义命令类型、Context、UI 协议与 Registry
+- 影响文件: `RooCode/commands/registry.py`
+- 依赖任务: 无
+- 完成标准: `CommandType / UIController / CommandContext / Command / CommandRegistry` 在 `registry.py` 实现；`register / register_sync / find / list_commands` 行为正确，alias 冲突抛 `ValueError`。
+- 实际产出: `registry.py:9-13`（`CommandType`）、`registry.py:15-20`（`UIController`）、`registry.py:23-32`（`CommandContext`）、`registry.py:38-47`（`Command`）、`registry.py:50-94`（`CommandRegistry`）
+
+## T2: 实现 parse_command 与 complete
+- 影响文件: `RooCode/commands/parser.py`
+- 依赖任务: T1
+- 完成标准: `parse_command("/foo bar")` 返回 `("foo", "bar", True)`；`parse_command("nothing")` 返回 `("", "", False)`；`parse_command("/")` 返回 `("", "", True)`；name 强制小写。`complete(registry, "/h")` 返回所有 name/alias 命中 `h` 前缀的 `"/" + name` 字典序列表。
+- 实际产出: `parser.py:6-16`（`parse_command`）、`parser.py:19-29`（`complete`）
+
+## T3: 实现 10 个内置 handler
+- 影响文件: `RooCode/commands/handlers/help.py`、`clear.py`、`compact.py`、`plan.py`、`do.py`、`session.py`、`memory.py`、`permission.py`、`status.py`、`skill.py`
+- 依赖任务: T1
+- 完成标准: 每个 handler 暴露 `async def handle_<name>(ctx)` 与 `<NAME>_COMMAND` 顶层常量；handler 类型与 spec.F4 一致；`/help` 支持 `args = ""` 列出全部、`args` 非空时打印单命令详情。
+- 实际产出:
+  - `help.py:12-39`（handler）、`help.py:41-48`（HELP_COMMAND，aliases `["h", "?"]`）
+  - `clear.py:7-23`（handler）、`clear.py:26-32`（LOCAL_UI）
+  - `compact.py:6-23`（handler）、`compact.py:26-33`（aliases `["c"]`）
+  - `plan.py:6-10`（handler）、`plan.py:13-19`（LOCAL_UI，aliases `["p"]`）
+  - `do.py:6-8`（handler）、`do.py:11-16`（LOCAL_UI）
+  - `session.py:8-110`（handler，含 list/resume/new/delete 四个子命令）
+  - `memory.py:6-39`（handler，list/clear/edit）
+  - `permission.py:11-110`（handler，mode/rules/add/reset）
+  - `status.py:11-43`（handler）、`status.py:45-52`（aliases `["s"]`）
+  - `skill.py:11-29`（handler，list/info/reload 三个子命令）、`skill.py:84-92`（aliases `["skills"]`）
+
+## T4: register_all_commands 聚合入口
+- 影响文件: `RooCode/commands/handlers/__init__.py`
+- 依赖任务: T3
+- 完成标准: `ALL_COMMANDS` 列出 10 个常量；`register_all_commands(registry)` 调用 `register_sync` 逐个注册，无 alias 冲突；模块顶层只 import 不副作用。
+- 实际产出: `handlers/__init__.py:15-26`（ALL_COMMANDS）、`handlers/__init__.py:29-31`（register_all_commands）
+
+## T5: 带依赖的命令工厂（review / tasks / trace / worktree / skill_register）
+- 影响文件: `RooCode/commands/handlers/review.py`、`tasks.py`、`trace.py`、`worktree.py`、`skill_register.py`
+- 依赖任务: T1
+- 完成标准: 这些命令依赖 `WorktreeManager / TaskManager / TraceManager / SkillExecutor`，必须用工厂函数（`create_*_command` / `register_skill_commands`）在 app 启动后注入；review 是无依赖 PROMPT 命令但保留在工厂层，由调用方决定何时注册。
+- 实际产出:
+  - `review.py:7-12`（REVIEW_PROMPT）、`review.py:15-19`（handler）、`review.py:22-28`（PROMPT）
+  - `tasks.py:65-95`（create_tasks_handler）、`tasks.py:98-106`（create_tasks_command）
+  - `trace.py:23-69`（create_trace_command）
+  - `worktree.py:13-45`（create_worktree_command）、`worktree.py:48-167`（子命令实现）
+  - `skill_register.py:18-95`（register_skill_commands，含 fork/inline 双路径）
+
+## T6: 输入框 Tab 补全 UI 组件
+- 影响文件: `RooCode/commands/completion.py`
+- 依赖任务: T2
+- 完成标准: `CompletionPopup` 继承 `textual.containers.Vertical`，dock 在底部；`show(items) / hide()` / `is_visible` 与 `Selected` 消息齐备；点选后发 `Selected(value)` 并自动隐藏。
+- 实际产出: `completion.py:9-57`（CompletionPopup）
+
+## T7: 单元测试
+- 影响文件: `tests/test_commands.py`
+- 依赖任务: T1-T5
+- 完成标准: 覆盖 `parse_command` 所有边界（空串、空白、纯 `/`、`/HELP` 大小写、多 args）；`CommandRegistry` 注册 / 查找 / alias / 冲突 / hidden / 异步注册；`complete` 前缀 / alias / hidden 排除 / 无命中；`register_all_commands` 数量 10、aliases 通；`handle_help / handle_plan / handle_do / handle_skill / handle_status / handle_session / handle_memory` 主路径与异常路径。
+- 实际产出: `tests/test_commands.py:80-128`（parse）、`128-184`（registry）、`192-227`（complete）、`235-285`（help）、`288-313`（plan/do）、`316-348`（skill）、`352-372`（status）、`376-405`（session）、`408-441`（memory）、`447-477`（register_all）
+
+## T8: 接入主流程 —— RooCodeApp 注册 / 补全 / 分发
+- 影响文件: `RooCode/app.py`
+- 依赖任务: T1-T6
+- 完成标准: `RooCodeApp` 持有 `self.command_registry: CommandRegistry`，构造时填默认命令；provider 就绪后追加 worktree / tasks / trace 命令与 skill 命令；输入 `/` 后 `on_chat_input_tab_complete` 触发 `complete`；`on_chat_input_submitted` 走 `_dispatch_command` → `parse_command` → `find` → `cmd.handler(ctx)`。
+- 实际产出:
+  - 注册: `app.py:554-555`（`self.command_registry = CommandRegistry()` / `register_all_commands`）
+  - skill→command: `app.py:687-689`（`register_skill_commands`）
+  - worktree 命令: `app.py:708-709`（`create_worktree_command` → `register_sync`）
+  - tasks 命令: `app.py:790-791`（`create_tasks_command`）
+  - trace 命令: `app.py:793-795`（`create_trace_command`）
+  - context 构造器: `app.py:870-888`（`_build_command_context`）
+  - 分发: `app.py:900-934`（`_dispatch_command`）
+  - 补全入口: `app.py:951-961`（`on_chat_input_tab_complete`）
+  - 选中回填: `app.py:970-1014`（`on_completion_popup_selected`）
+  - 弹窗组件挂载: `app.py:597`（`yield CompletionPopup()`）
+
+## T9: 端到端验证
+- 影响文件: 无
+- 依赖任务: T8
+- 完成标准: TUI 启动后输入 `/status` 看到 `RooCode 状态`、`模式 / 会话 / Token / 工具 / 记忆 / 工作目录 / 版本` 全部字段；输入 `/` 弹补全菜单；输入 `/review` 把 `REVIEW_PROMPT` 发回 Agent；`pytest tests/test_commands.py` 与 `ruff check RooCode/commands/` 全绿。
+- 实际产出: `tests/test_commands.py` 覆盖了 parse / registry / complete / 7 个 handler 与 register_all 的端到端逻辑；TUI 流程通过手动验证（见 checklist 4）。
+
+## 进度
+- [ ] T1
+- [ ] T2
+- [ ] T3
+- [ ] T4
+- [ ] T5
+- [ ] T6
+- [ ] T7
+- [ ] T8
+- [ ] T9
+
+
+
+
+# ch10: Slash Command Checklist
+
+## 1. 实现完整性
+
+- [ ] `CommandType` 枚举 `LOCAL / LOCAL_UI / PROMPT` 在 `RooCode/commands/registry.py:9-13`
+- [ ] `UIController` Protocol 暴露 `add_system_message / send_user_message / set_plan_mode / get_token_count / refresh_status` 在 `RooCode/commands/registry.py:15-20`
+- [ ] `CommandContext` dataclass 含 args/agent/conversation/session/session_manager/memory_manager/ui/config 八字段在 `RooCode/commands/registry.py:23-32`
+- [ ] `Command` dataclass 含 name/description/type/handler/aliases/usage/arg_prompt/hidden 在 `RooCode/commands/registry.py:38-47`
+- [ ] `CommandRegistry.__init__` 含 `_commands / _alias_map / _lock = asyncio.Lock()` 在 `RooCode/commands/registry.py:50-54`
+- [ ] `CommandRegistry.register / register_sync / find / list_commands` 在 `RooCode/commands/registry.py:56-94`，alias 冲突抛 `ValueError("conflicts with...")`
+- [ ] `parse_command` 在 `RooCode/commands/parser.py:6-16`：非 `/` 前缀返回 `("", "", False)`；`/` 返回 `("", "", True)`；name 小写；空白拆 `(name, args)`
+- [ ] `complete` 在 `RooCode/commands/parser.py:19-29`：剥前导 `/`，遍历非 hidden 命令的 name + aliases，返回字典序 `["/xxx", ...]`
+- [ ] 10 个内置 handler 全部存在：`RooCode/commands/handlers/{help,clear,compact,plan,do,session,memory,permission,status,skill}.py`，每个文件导出 `handle_<name>` 与 `<NAME>_COMMAND`
+- [ ] `register_all_commands` 在 `RooCode/commands/handlers/__init__.py:29-31` 注册 10 个常量，无 alias 冲突
+- [ ] 带依赖的命令工厂：`create_tasks_command` / `create_trace_command` / `create_worktree_command` / `register_skill_commands` 分别在 `handlers/tasks.py:98-106`、`handlers/trace.py:23-69`、`handlers/worktree.py:13-45`、`handlers/skill_register.py:18-95`
+- [ ] `REVIEW_PROMPT` 文案在 `RooCode/commands/handlers/review.py:7-12` 含「逻辑错误 / 安全问题 / 性能问题 / 代码风格」四条
+- [ ] `CompletionPopup` Textual 组件在 `RooCode/commands/completion.py:9-57`，含 `show / hide / Selected` 消息
+
+## 2. 接入完整性
+
+- [ ] `grep -rn "register_all_commands" RooCode/ --include="*.py"` 命中 `RooCode/app.py:46` 和 `RooCode/app.py:555` 的非测试调用
+- [ ] `grep -rn "self.command_registry" RooCode/app.py | wc -l` 输出 ≥ 8（注册、补全、分发、_build_command_context、skill_register 都引用）
+- [ ] `grep -rn "parse_command" RooCode/app.py` 命中 `RooCode/app.py:901`
+- [ ] `grep -rn "from RooCode.commands.completion" RooCode/app.py` 命中 `RooCode/app.py:45`
+- [ ] `RooCodeApp.command_registry` 初始化在 `RooCode/app.py:554-555`
+- [ ] `register_skill_commands` 调用在 `RooCode/app.py:687-689`
+- [ ] `create_worktree_command` / `create_tasks_command` / `create_trace_command` 注册在 `RooCode/app.py:708-709 / 790-791 / 793-795`
+- [ ] `CompletionPopup` 挂载在 `RooCode/app.py:597`（`yield CompletionPopup()`）
+- [ ] Tab 补全入口 `on_chat_input_tab_complete` 在 `RooCode/app.py:951-961`，调用 `complete(self.command_registry, event.text)`
+- [ ] 命令分发 `_dispatch_command` 在 `RooCode/app.py:900-934`，三种 `CommandType` 由 handler 内部决定行为（handler 通过 `ctx.ui` 触发不同副作用）
+- [ ] `_build_command_context` 在 `RooCode/app.py:870-888`，config dict 包含 `registry / set_session / set_conversation / clear_chat / render_restored / skill_loader / skill_executor`
+- [ ] 入口路径：用户在 TUI 输入 `/<name>` → `on_chat_input_submitted` (`app.py:945`) → `_dispatch_command` (`app.py:900`) → `parse_command` (`app.py:901`) → `registry.find` (`app.py:921`) → `cmd.handler(ctx)` (`app.py:932`)
+
+## 3. 编译与测试
+
+- [ ] `cd /Users/codemelo/RooCode && ruff check RooCode/commands/ tests/test_commands.py` 无错误
+- [ ] `cd /Users/codemelo/RooCode && pytest tests/test_commands.py -v` 全部测试通过（`TestParseCommand`、`TestCommandRegistry`、`TestComplete`、`TestHelpHandler`、`TestPlanDoHandlers`、`TestSkillHandler`、`TestStatusHandler`、`TestSessionHandler`、`TestMemoryHandler`、`TestRegisterAllCommands` 等 10 个测试类）
+- [ ] `pytest tests/test_commands.py::TestParseCommand -v` 8 个测试用例全过（normal / with_args / case_insensitive / only_slash / not_a_command / empty_input / whitespace_input / leading_spaces / multiple_args）
+- [ ] `pytest tests/test_commands.py::TestCommandRegistry -v` 验证 alias 冲突、name 冲突、跨字段冲突、async 注册四类异常路径
+- [ ] `pytest tests/test_commands.py::TestRegisterAllCommands::test_all_10_commands_registered -v` 验证 `{help, compact, clear, plan, do, session, memory, permission, status, skill}` 全部到位
+
+## 4. 端到端验证
+
+- [ ] 在 TUI 中输入 `/status` 后看到 `RooCode 状态` 输出（含 `模式 / 会话 / Token / 工具 / 记忆 / 工作目录 / 版本` 字段）—— `RooCode/commands/handlers/status.py:11-43` 的 handler 输出
+- [ ] 在 TUI 中输入 `/help` 看到 `可用命令：` 列表 —— `RooCode/commands/handlers/help.py:31-39` 的 handler
+- [ ] 在 TUI 中输入 `/h`（别名）效果等同 `/help` —— `RooCode/commands/handlers/help.py:43`（aliases=["h", "?"]）
+- [ ] 在 TUI 中输入 `/` 后按 Tab 弹出补全菜单 —— `app.py:951-961` 触发 `popup.show(matches)`
+- [ ] 在 TUI 中输入 `/skill list` 看到已加载的 Skill 列表 —— `RooCode/commands/handlers/skill.py:31-41`
+- [ ] 在 TUI 中输入 `/review fix race condition`，TUI 把 `REVIEW_PROMPT + "\n\n额外关注：fix race condition"` 当 user message 发给 LLM —— `RooCode/commands/handlers/review.py:15-19`
+- [ ] 在 TUI 中输入 `/plan 设计登录模块`，UI 进入 Plan 模式且立刻把「设计登录模块」当 user message 发出 —— `RooCode/commands/handlers/plan.py:6-10`
+- [ ] 留存证据：未提供截图（手动 TUI 验证不在课程验收流程要求范围内）
+
+## 5. 文档
+
+- [ ] `docs/python/ch10/spec.md` 存在
+- [ ] `docs/python/ch10/tasks.md` 存在
+- [ ] `docs/python/ch10/checklist.md` 存在
+- [ ] `git log --oneline origin/python -- RooCode/commands/` 至少有一条引入 Slash Command 框架的 commit

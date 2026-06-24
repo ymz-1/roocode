@@ -1,0 +1,295 @@
+# ch15: AgentTeam Spec
+
+## 1. 背景
+
+SubAgent（ch13）解决了一次性子任务的上下文隔离，但拓扑是星型：所有子 Agent 只能和主 Agent 通信，子 Agent 之间彼此看不见。当任务规模上来——四个模块同时重构、多角度并行调查 bug、一个 Agent 需要把发现告诉另一个——星型拓扑下主 Agent 成了信息中转瓶颈，子任务被迫串行。这一章把"长期协作团队"做成 RooCode 的一等概念：多个 Agent 组成 Team，并行干活、直接互发消息、共享任务列表和邮箱，主 Agent 可选切换为 Coordinator Mode 专职调度。
+
+## 2. 目标
+
+提供 `AgentTeam` / `TeammateInfo` / `TeamManager` / `Mailbox` / `SharedTaskStore` / `AgentNameRegistry` 一整套数据结构与服务，并暴露 `SendMessageTool` / `TeamCreateTool` / `TeamDeleteTool` 三个工具，让 LLM 在对话里：1) 调 `TeamCreate` 建团队（按环境自动选 tmux / iterm2 / in-process 后端，并在 `~/.RooCode/teams/<name>/` 落盘 config.json + tasks.json + mailbox/），2) 调 `Agent` 工具带 `team_name` 把队员 spawn 进团队（独立 worktree + 受限工具池），3) 队员之间通过 `SendMessage` 走 `Mailbox` 互发消息、按名字或 agent_id 寻址、支持 `to="*"` 广播，4) Lead 每轮迭代开头 `_consume_mailbox` 把收件箱里的消息转 user message 注入对话，5) 启用 `enable_coordinator_mode` 后 Lead 通过 `apply_coordinator_filter` 把工具集收窄到 12 项白名单。Tmux / iTerm2 后端时新 pane 由 `build_cli_command` 拼出 `RooCode -p` 命令字符串，通过 `RooCode_TEAM_NAME` / `RooCode_TEAMMATE_NAME` / `RooCode_MAILBOX_DIR` 环境变量与 Lead 共享同一份 mailbox 目录。
+
+## 3. 功能需求
+
+- F1: `BackendType` 枚举三档 `TMUX="tmux"` / `ITERM2="iterm2"` / `IN_PROCESS="in-process"`；`detect_backend(teammate_mode, is_interactive)` 按 `teammate_mode == "in-process" or not is_interactive` → `TMUX env` → `TERM_PROGRAM == "iTerm.app" + it2 可执行` → `tmux 可执行` 的优先级自动选择；都不命中抛 `BackendDetectionError` 而非静默回退（保证用户不会在不知情下失去进程隔离）。
+- F2: `AgentTeam` dataclass 持有 `name / lead_agent_id / members: list[TeammateInfo] / config_path / description`，可 `to_dict` / `from_dict` / `save` / `load`；`get_member(name)` 同时按 `name` 或 `agent_id` 查找；`set_member_active(name, is_active)` 翻转活跃标志；`all_idle()` 返回所有成员是否都为 `is_active is False`。
+- F3: `TeammateInfo` dataclass 字段 `name / agent_id / agent_type / model / worktree_path / backend_type / is_active`，`is_active: bool | None = None` 三值语义：`None` 或 `True` 表示活跃，`False` 表示空闲；删除直接从 members 列表移除不留墓碑。
+- F4: `TeamManager` 提供 `detect_backend` / `create_team` / `get_team` / `get_task_store` / `get_mailbox` / `register_member` / `set_member_idle` / `register_inprocess_handle` / `register_pane_id` / `get_pane_id` / `delete_team` / `get_team_for_teammate` / `on_teammate_completed` 共 13 个公开方法；内部维护 `_teams` / `_task_stores` / `_mailboxes` / `_inprocess_handles` / `_pane_ids` / `_teammate_team_map` / `_detected_backend` 七个字典/缓存；`_detected_backend` 第一次检测后缓存复用。
+- F5: `Mailbox` 基于 `<base_dir>/<agent_id>/<timestamp>_<id>.json` 单文件单消息模型：`write(agent_id, msg)` 落盘 ；`read(agent_id)` 只读不删；`consume(agent_id)` 读完立刻 `f.unlink()`；`broadcast(team_members, msg, exclude)` 按列表逐个 write 排除 exclude；`cleanup(agent_id)` / `cleanup_all()` 清空目录。
+- F6: `MailboxMessage` 字段 `id / from_agent / to_agent / content / summary / message_type / timestamp / metadata`；`message_type` 三档 `text / shutdown_request / shutdown_response` 由 `SendMessageTool.VALID_MESSAGE_TYPES` 守门；`text` 类型必须带非空 `summary`（5-10 词）否则报错。
+- F7: `create_message(from_agent, to_agent, content, summary, message_type, metadata)` 统一构造器，自动填 `id=uuid4().hex[:12]` 和 `timestamp=time.time()`。
+- F8: `SharedTaskStore` 基于单文件 `tasks.json`，结构 `{"next_id": int, "tasks": [...]}`；`create / get / list_tasks / update / init_empty` 五个方法；`SharedTask` 字段 `id / title / description / status / assignee / blocks / blocked_by / created_by`，`status` 四档 `pending / in_progress / completed / blocked`。
+- F9: `AgentNameRegistry` 进程内单例（线程安全 double-checked locking）；`register(name, agent_id)` / `resolve(name_or_id)`（先按 name 查再按 id 反查）/ `unregister(name)` / `list_all()` / `reset()` 五个方法。
+- F10: `TeamManager.create_team(name, lead_agent_id, description, teammate_mode, is_interactive)` 调 `detect_backend` 决定后端 → `unique_team_name` 自动加 `-2/-3/...` 后缀避免同名 → 在 `~/.RooCode/teams/<slug>/` 建目录 → 写 config.json + tasks.json + mailbox/ → 缓存到 `_teams` / `_task_stores` / `_mailboxes`。
+- F11: `TeamManager.delete_team(team_name)` 先校验所有成员都 idle（`is_active is False`），否则报 `Cannot delete team: active members: ...`；通过后遍历每个 member：unregister 名字、cancel in-process handle、kill pane、git worktree remove、trace manager remove；最后 cleanup mailbox + 删团队目录 + 弹出三个缓存字典。
+- F12: `spawn_inprocess_teammate(agent, prompt, name, conversation)` 用 `asyncio.create_task` 起协程跑 `agent.run_to_completion`，返 `InProcessTeammateHandle{agent, task, name}`；`handle.done` 判完成、`handle.result` 安全取结果、`handle.cancel()` 取消未完成 task。
+- F13: `spawn_tmux_teammate` 三级 fallback：先尝试 `split-window -h -t <team_name>` → 失败则 `new-window` + `split-window` → 再失败则 `new-session -d` + `list-panes`；用 `build_cli_command` 拼出 `RooCode_TEAM_NAME=X RooCode_TEAMMATE_NAME=Y RooCode_MAILBOX_DIR=Z RooCode -p --work-dir <wt> '<prompt>'` 字符串，prompt 内单引号转义为 `'\''`；最后 `send-keys -t <pane> <cmd> Enter` 启动；`kill_pane(pane_id)` best-effort 静默失败。
+- F14: `spawn_iterm2_teammate` 复用 `build_cli_command`，通过 `it2 split-pane --command "/bin/zsh -c '<cmd>'"` 创建新 pane 返回 `ITermPaneInfo{session_id}`。
+- F15: `save_transcript(team_name, agent_id, conv)` / `load_transcript(team_name, agent_id)` 把 `ConversationManager.history`（含 tool_uses / tool_results 块）序列化为 JSON 落到 `~/.RooCode/teams/<team>/transcripts/<agent_id>.json`，加载时 `env_injected = ltm_injected = True` 防止重复注入。
+- F16: `Agent._consume_mailbox(conversation)` 在每轮迭代开头钩入：仅当 `self.team_name and self._team_manager` 非空时取 mailbox.consume 自己的 agent_id；每条消息前缀 `[Message from <sender>] ` 或 `[<message_type> from <sender>] ` 后 `conversation.add_user_message`；异常吞掉记 debug。
+- F17: `TeamCreateTool` 暴露 `team_name` 必填 + `description` 可选；调 `detect_backend` 不通过返 IsError；通过后 `team_manager.create_team`；如 `is_coordinator_mode(enable_coordinator_mode)` 返 true 则把 `parent_agent.coordinator_mode = True`、备份 `_full_registry`、把 `parent_agent.registry = apply_coordinator_filter(registry)`，输出附带 "Coordinator Mode activated" 提示。
+- F18: `TeamDeleteTool` 暴露 `team_name` 必填；调 `team_manager.delete_team` 捕获 `TeamError` 返 IsError；如 `parent_agent.coordinator_mode` 为 true 则恢复 `_full_registry` 并清零 flag，输出附带 "Coordinator Mode deactivated" 提示。
+- F19: `SendMessageTool` 暴露 `to / message / summary / message_type / metadata`；先校验 `message_type in VALID_MESSAGE_TYPES`，再校验 `text` 类型必须有 `summary`；`to == "*"` 走 `mailbox.broadcast(member_ids ∪ {lead_agent_id} \ {self})`，否则用 `AgentNameRegistry.instance().resolve(to)` 解析目标 id；写完后 `_wake_pane(target_id)` 向 tmux pane send-keys 空行触发新消息读取（pane 后端唤醒机制）。
+- F20: `AgentTool._execute_as_teammate(p)` 处理 `team_name != None` 分支：校验 team 存在、按 base_name 同名冲突自动加 `-2/-3/...`、可选解析 `subagent_type` 否则 fork、`worktree_manager.create(f"team-{team_name}/{teammate_name}", "HEAD")` 建独立 worktree、`build_teammate_tools` 按 backend 类型构造队员工具池（in-process 严格白名单 / pane 模式只剔除 `TeamCreate` 和 `TeamDelete`）、`register_member` 注册到团队 + AgentNameRegistry、按 backend 分发 `spawn_inprocess_teammate` 或 `_spawn_pane_teammate`。
+
+## 4. 非功能需求
+
+- N1: `Mailbox` 单文件单消息模型避免跨进程并发写覆盖：每条消息文件名 `<timestamp>_<id>.json` 全局唯一，写入无需文件锁；`consume` 按 `sorted(d.iterdir())` 时间排序保证 FIFO；`unlink` 单文件操作在 POSIX 文件系统上原子，不会丢消息。
+- N2: `detect_backend` 检测失败不静默回退到 in-process——直接抛 `BackendDetectionError` 让用户显式选择：要么装 tmux / iTerm2+it2，要么在 config.yaml 设 `teammate_mode: "in-process"`。理由是 pane 后端提供的进程隔离是团队模式的核心保障，静默降级会让用户失去隔离能力还不自知。
+- N3: `AgentNameRegistry` 是进程内单例，因此跨进程的 pane teammate 必须自己在子进程内重新注册名字 → agent_id 映射，不能依赖 Lead 进程的注册表；`resolve` 同时支持按 name 和按 agent_id 反查，给 Lead 端 SendMessage 用名字、给子进程端用 agent_id 都能命中。
+- N4: `TeamManager._detected_backend` 一旦检测过就缓存，整个 team manager 生命周期内不变。同进程内多次 `create_team` 不会重新探测环境——保证一致性，避免中途装 tmux 导致前后行为不一致。
+- N5: `_consume_mailbox` 必须放在 Agent 每轮迭代开头（在调 LLM 之前），不能放在迭代结束：放结束会让"工具调用完成 → idle → 下轮才看到新消息"出现一轮延迟；放开头保证 LLM 看到的对话历史里已经包含队员的最新消息，决策不滞后。
+- N6: `TeamCreateTool` 启用 Coordinator Mode 时必须把原 `registry` 备份到 `parent_agent._full_registry`，`TeamDeleteTool` 恢复时从这里读回——不能依赖重新构造，因为 registry 里可能已经注入了运行时动态注册的工具（MCP / Skill）。
+- N7: `SendMessageTool` 的 `_wake_pane` 在 pane teammate 场景必须 send-keys 触发新消息读取（pane 进程在 `RooCode -p` 单次执行模式下会阻塞在 stdin），否则消息只是写入 mailbox 但对方进程感知不到；in-process teammate 不需要 wake 因为同进程 `_consume_mailbox` 每轮自动跑。
+- N8: `build_cli_command` 把 `prompt` 内的单引号转义为 `'\''`（关闭→插入字面单引号→重开），否则 prompt 里出现单引号会破坏 shell 解析；前缀环境变量 `RooCode_TEAM_NAME` / `RooCode_TEAMMATE_NAME` 通过空格分隔但不加引号，假设值是合法标识符。
+- N9: `delete_team` 必须先校验所有 member `is_active is False`，活跃成员存在时拒绝删除——避免运行中的 in-process 协程或 pane 进程突然失去 mailbox 后悬挂。Active 检查用 `is_active is not False`（`None` 和 `True` 都算 active）。
+- N10: 测试运行 `Mailbox` 和 `AgentTeam.save` 必须 `monkeypatch / patch("RooCode.teams.models.Path.home", ...)` 重定向 home 到 `tmp_path`，否则跑完测试会在用户主目录残留 `~/.RooCode/teams/` 目录污染。
+- N11: `AgentNameRegistry.reset()` 在 pytest fixture 中 autouse 调用——单例在用例间共享会让 register 状态泄漏，导致 `test_register_and_resolve` 后跑的用例看到上个用例的残留映射。
+- N12: `spawn_iterm2_teammate` 通过外部 `it2` CLI 而非直接 osascript——it2 是 iTerm2 官方提供的稳定 CLI，比 osascript 字符串拼接的 AppleScript 更可靠且支持版本演进。
+
+## 5. 设计概要
+
+- 核心数据结构:
+ - `AgentTeam`：团队聚合 dataclass，`members: list[TeammateInfo]` 列表非 map（队员数不大，遍历足够），通过 `config_path` 持久化到 `~/.RooCode/teams/<slug>/config.json`。
+ - `TeammateInfo`：队员元信息 dataclass，`is_active: bool | None` 三值语义；`agent_id` 是全局唯一进程标识；`worktree_path` 关联到 ch14 的 worktree。
+ - `TeamManager`：全局团队注册表 + 多类资源缓存（mailbox / task store / inprocess handle / pane id / teammate→team 反查映射），是 Lead 进程的"团队服务总线"。
+ - `Mailbox` + `MailboxMessage`：单文件单消息模型，靠时间戳前缀文件名保证 FIFO 且跨进程写入无冲突；支持 `text / shutdown_request / shutdown_response` 三种类型。
+ - `SharedTaskStore` + `SharedTask`：JSON 文件实现的共享任务列表，团队内所有成员通过 `team_manager.get_task_store(team_name)` 读到同一份。
+ - `AgentNameRegistry`：进程内单例（线程安全 double-checked），把人类可读的 name 映射到 agent_id，给 SendMessage 寻址用。
+ - `InProcessTeammateHandle`：包装 `asyncio.Task`，供 `TeamManager` 跟踪 in-process 队员生命周期。
+- 主流程（按生命周期）:
+ - 创建：用户消息 → 主 Agent → LLM 调 `TeamCreate(team_name="X")` → `team_manager.detect_backend()` 选模式 → `team_manager.create_team` 在 `~/.RooCode/teams/x/` 落 config.json + tasks.json + mailbox/ → 可选切 Coordinator Mode（备份 `_full_registry` + `apply_coordinator_filter`）。
+ - Spawn 队员：Lead LLM 调 `Agent(team_name="X", name="alice", prompt="...")` → `AgentTool.execute` 看到 `team_name` 非空走 `_execute_as_teammate` → 校验团队、解析子 agent type / fork、`worktree_manager.create` 建独立 wt、按 backend 调 `build_teammate_tools` 构造工具池、`register_member` 注册到团队 + `AgentNameRegistry.instance().register`。
+ - In-process：`spawn_inprocess_teammate(agent, prompt, name)` 起 `asyncio.create_task` 跑 `agent.run_to_completion`，handle 注册到 `team_manager._inprocess_handles`。
+ - Pane 后端：`spawn_tmux_teammate` / `spawn_iterm2_teammate` 用 `build_cli_command` 拼出带 `RooCode_TEAM_NAME` / `RooCode_TEAMMATE_NAME` / `RooCode_MAILBOX_DIR` env 的 `RooCode -p` 命令字符串 → tmux send-keys / it2 split-pane 启动 → pane_id 注册到 `team_manager._pane_ids`。
+ - 通信：队员调 `SendMessage(to="bob", message="...", summary="...")` → `AgentNameRegistry.resolve("bob")` → target_id → `mailbox.write(target_id, msg)` → `_wake_pane(target_id)`（pane 队员需要）→ 对方下一轮 `_consume_mailbox` 拿到。
+ - Lead 感知：每轮 Lead `agent.run_to_completion` 内部 `_consume_mailbox(conversation)` 把 `mailbox.consume(self.agent_id)` 的所有消息转 user message 注入 conversation，前缀 `[Message from X] ` 或 `[shutdown_request from X] `。
+ - Idle 通知：`AgentTool` 后台任务完成回调 `team_manager.on_teammate_completed(agent_id)` → `set_member_idle` 把 `is_active=False` + 写一条 `"Teammate 'X' is now idle"` 到 Lead 邮箱。
+ - Coordinator Mode：`apply_coordinator_filter(registry)` 把工具集筛到 `COORDINATOR_MODE_ALLOWED_TOOLS` 12 项 `{Agent, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate, TeamCreate, TeamDelete, ReadFile, Glob, Grep, Bash}`（写工具 `WriteFile / EditFile` 被排除）；`TeamDeleteTool` 恢复 `_full_registry`。
+ - Stop：`TeamDelete(team_name="X")` → `team_manager.delete_team` → 校验全员 idle → 遍历每个 member：unregister name、cancel handle、kill pane、git worktree remove、trace_manager.remove → cleanup mailbox + 删团队目录 + 弹出三个缓存。
+- 调用链（模块层级）:
+ - `RooCode/app.py:730-762` 在 `RooCodeApp.__init__` 后段创建 `TeamManager(worktree_manager, trace_manager)`，把 `team_manager` 注入 `AgentTool`，把 `TeamCreateTool / TeamDeleteTool / SyntheticOutputTool` 注册进 registry，把 `agent._team_manager = team_manager` 写回主 Agent。
+ - `RooCode/agent.py:324-326` 主 Agent `__init__` 声明 `self.coordinator_mode / self.team_name / self._team_manager` 三个字段；`:433 / :957` 在 `run_to_completion` 主循环开头调 `self._consume_mailbox(conversation)`；`:471 / :937` 给 `build_system_prompt` 传 `coordinator_mode=self.coordinator_mode` 切提示词。
+ - `RooCode/tools/agent_tool.py:86-87` `execute` 入口看到 `p.team_name` 非空时优先走 `_execute_as_teammate`（先于 fork / sync / async 分发）；`:246-414` 实现完整队员 spawn 流程。
+- 与其他模块的交互:
+ - 依赖 `RooCode/agent`（Agent 实例 / `run_to_completion` / 系统提示注入）、`RooCode/conversation`（ConversationManager / Message / ToolUseBlock / ToolResultBlock）、`RooCode/agents/tool_filter`（`apply_coordinator_filter` / `build_teammate_tools` / `COORDINATOR_MODE_ALLOWED_TOOLS` / `IN_PROCESS_TEAMMATE_ALLOWED_TOOLS`）、`RooCode/worktree`（每个队员独立 worktree）、`RooCode/tools/base`（Tool / ToolResult / ToolRegistry）。
+ - 被 `RooCode/app.py`（注册三件套工具 + 写回 `agent._team_manager`）、`RooCode/tools/agent_tool.py`（`_execute_as_teammate` 调 spawn / register）、`RooCode/prompts.py`（`build_system_prompt(coordinator_mode=...)` 切系统提示词）调用。
+
+## 6. Out of Scope
+
+- 不实现 PR 文档里描述的 `planModeRequired` 字段和审批工作流——`TeammateInfo` 只保留基础元信息，审批门槛由后续章节扩展。
+- 不实现 `shutdown_response` 完整双向握手协议——只保留 `message_type` 字段的三档枚举，握手语义由 LLM 在文本层约定。
+- 不实现共享任务依赖图的拓扑排序自动调度——`SharedTask.blocks / blocked_by` 字段已存但 store 仅做 CRUD，依赖推断由 Lead LLM 从任务列表文本自己读出。
+- 不实现"队员后从磁盘恢复对话续写"机制——in-process 队员 task 完成或 cancel 后即终止，transcript 落盘仅供事后回看，不支持 resume；要 Lead 想再用需要重新 spawn。
+- 不实现"协调模式四阶段工作流"强制约束（Research / Synthesis / Implementation / Verification）——`get_coordinator_system_prompt` 写入提示词层引导，但工具层不强制顺序。
+- 不实现 `RooCode_COORDINATOR_MODE` 自动激活——必须 `enable_coordinator_mode=True` 配合 env var 双开关同时打开才生效，避免 Lead 进程被意外切到协调模式。
+- 不实现 mailbox 的跨节点分布式同步——团队只在单机内运作，所有 mailbox 文件在本地 `~/.RooCode/teams/<name>/mailbox/` 下；要跨机协作需要外部传输层。
+- 不实现 worker pane 进程的自动重启——pane 进程 crash 后 Lead 端 `pane_id` 仍记录但实际 pane 已死；用户需手动 `TeamDelete` 然后重建。
+
+## 7. 完成定义
+
+见 [checklist.md](checklist.md)，所有条目勾上即完成。
+
+
+
+# ch15: AgentTeam Tasks
+
+> 任务粒度：每个任务可在一次会话内完成，可独立交付。
+
+## T1: 定义 BackendType / TeammateInfo / AgentTeam 三个核心模型
+- 影响文件: `RooCode/teams/models.py`（`BackendType` @ 10-13；`TeammateInfo` @ 16-31；`_sanitize_name` @ 34-37；`AgentTeam` @ 40-102；`resolve_team_dir` @ 105-107；`unique_team_name` @ 110-117）
+- 依赖任务: 无
+- 完成标准: `BackendType(str, Enum)` 三档常量 `TMUX / ITERM2 / IN_PROCESS`；`TeammateInfo` dataclass 7 字段含 `is_active: bool | None = None` 三值；`AgentTeam` 含 `get_member` / `add_member` / `remove_member` / `set_member_active` / `all_idle` / `active_members` / `to_dict` / `from_dict` / `save` / `load`；`get_member` 按 name 或 agent_id 双向查找；`resolve_team_dir` 落到 `~/.RooCode/teams/<slug>/`；`unique_team_name` 同名冲突自动加 `-2/-3/...` 后缀。
+- [ ] 完成
+
+## T2: 实现 Mailbox + MailboxMessage（单文件单消息）
+- 影响文件: `RooCode/teams/mailbox.py`（`MailboxMessage` @ 11-27；`Mailbox` @ 30-102；`create_message` @ 105-122）
+- 依赖任务: 无
+- 完成标准: `MailboxMessage` 8 字段含 `id / from_agent / to_agent / content / summary / message_type / timestamp / metadata`；`message_type` 注释三档 `text | shutdown_request | shutdown_response`；`Mailbox.write` 以 `<timestamp>_<id>.json` 为文件名落到 `<base>/<agent_id>/` 目录；`read` 只读不删按 `sorted(d.iterdir())` 时间序；`consume` 读完立刻 `f.unlink()` 保证 FIFO；`broadcast(team_members, msg, exclude)` 逐个 write 排除 exclude；`cleanup` / `cleanup_all` 清目录；`create_message` 自动填 `uuid4().hex[:12]` 和 `time.time()`。
+- [ ] 完成
+
+## T3: 实现 detect_backend 优先级链
+- 影响文件: `RooCode/teams/backend_detect.py`（`BackendDetectionError` @ 9-10；`_in_tmux_session` @ 13-14；`_in_iterm2` @ 17-18；`_it2_available` @ 21-22；`_tmux_installed` @ 25-26；`detect_backend` @ 29-51）
+- 依赖任务: T1
+- 完成标准: 优先级 `teammate_mode == "in-process" or not is_interactive` → `TMUX` env → `TERM_PROGRAM == "iTerm.app" + shutil.which("it2")` → `shutil.which("tmux")`；都不命中抛 `BackendDetectionError` 而非静默回退；错误消息含 `tmux: brew install tmux` 和 `iTerm2 + it2 CLI` 安装指引并提示 `teammate_mode: "in-process"` 选项。
+- [ ] 完成
+
+## T4: 实现 SharedTaskStore + SharedTask
+- 影响文件: `RooCode/teams/shared_task.py`（`SharedTask` @ 9-25；`SharedTaskStore` @ 28-；`__init__` + `_load` + `_save`；`create` / `get` / `list_tasks` / `update` / `init_empty`）
+- 依赖任务: 无
+- 完成标准: `SharedTask` dataclass 8 字段含 `id / title / description / status / assignee / blocks / blocked_by / created_by`；`status` 注释四档 `pending | in_progress | completed | blocked`；`SharedTaskStore` 用单文件 `tasks.json` 结构 `{"next_id": int, "tasks": [...]}`；`create` 自增 id 返 `SharedTask` 实例；`list_tasks(status=None, assignee=None)` 双过滤；`update` 部分字段更新 + `add_blocks` / `add_blocked_by` 列表追加（去重）；`init_empty` 清空 + 重置 `_next_id=1` + save。
+- [ ] 完成
+
+## T5: 实现 AgentNameRegistry 单例
+- 影响文件: `RooCode/teams/registry.py`（`AgentNameRegistry` @ 6-40）
+- 依赖任务: 无
+- 完成标准: 进程内单例（线程安全 double-checked locking with `_lock = threading.Lock()`）；`instance()` / `reset()` 类方法；`register(name, agent_id)` / `resolve(name_or_id)` 同时支持按 name 和按 id 反查 / `unregister(name)` / `list_all()` 实例方法；`_names: dict[str, str]` 内部存储 name → agent_id 映射。
+- [ ] 完成
+
+## T6: 实现 spawn_inprocess_teammate + InProcessTeammateHandle
+- 影响文件: `RooCode/teams/spawn_inprocess.py`（`InProcessTeammateHandle` @ 14-40；`spawn_inprocess_teammate` @ 43-56）
+- 依赖任务: T1
+- 完成标准: `InProcessTeammateHandle(agent, task, name)` 属性 `done` / `result`（已完成时安全取结果异常返 None）/ `cancel()` 取消未完成 task；`spawn_inprocess_teammate(agent, prompt, name, conversation=None)` 用 `asyncio.create_task` 起协程跑 `agent.run_to_completion(prompt)` 或 `agent.run_to_completion("", conversation)`（传 conversation 走 fork 路径）；task name 设为 `f"teammate-{name}"`。
+- [ ] 完成
+
+## T7: 实现 spawn_tmux_teammate + build_cli_command + kill_pane
+- 影响文件: `RooCode/teams/spawn_tmux.py`（`TmuxPaneInfo` @ 10-13；`TmuxSpawnError` @ 16-17；`_run_tmux` @ 20-29；`build_cli_command` @ 32-56；`spawn_tmux_teammate` @ 59-108；`send_keys_to_pane` @ 111-115；`kill_pane` @ 118-122）
+- 依赖任务: T1
+- 完成标准: `build_cli_command` 拼出 `RooCode_TEAM_NAME=X RooCode_TEAMMATE_NAME=Y RooCode_MAILBOX_DIR=Z RooCode -p --work-dir <wt> [--agent-type X] [--model X] '<prompt>'`，prompt 内单引号转义为 `'\''`；`spawn_tmux_teammate` 三级 fallback——先 `split-window -h -t <team_name>` → 失败则 `new-window` + `split-window` → 再失败则 `new-session -d` + `list-panes` 取第一个；最后 `send-keys -t <pane> <cmd> Enter`；`kill_pane` best-effort 静默失败；`send_keys_to_pane` 用于 wake pane。
+- [ ] 完成
+
+## T8: 实现 spawn_iterm2_teammate
+- 影响文件: `RooCode/teams/spawn_iterm2.py`（`ITermPaneInfo` @ 10-12；`ITermSpawnError` @ 15-16；`_run_it2` @ 19-28；`spawn_iterm2_teammate` @ 31-58）
+- 依赖任务: T7
+- 完成标准: 复用 `build_cli_command` 拼命令；通过 `it2 split-pane --command "/bin/zsh -c '<cmd>'"` 创建新 pane；返回 `ITermPaneInfo{session_id}`；spawn 失败抛 `ITermSpawnError`（不静默吞）；使用外部 `it2` CLI 而非 osascript 字符串拼接。
+- [ ] 完成
+
+## T9: 实现 transcript 持久化
+- 影响文件: `RooCode/teams/transcript.py`（`_serialize_conversation` @ 10-33；`_deserialize_conversation` @ 36-64；`save_transcript` @ 67-79；`load_transcript` @ 82-92）
+- 依赖任务: T1
+- 完成标准: `save_transcript(team_name, agent_id, conv)` 把 `conv.history`（含 tool_uses / tool_results 块）序列化 JSON 落到 `<team_dir>/transcripts/<agent_id>.json`；`load_transcript` 反序列化时 `env_injected = ltm_injected = True` 防止重复注入环境消息；tool_uses 用 `ToolUseBlock{tool_use_id, tool_name, arguments}` 结构，tool_results 用 `ToolResultBlock{tool_use_id, content, is_error}`。
+- [ ] 完成
+
+## T10: 实现 TeamManager 全套方法
+- 影响文件: `RooCode/teams/manager.py`（`TeamError` @ 27-28；`TeamManager.__init__` @ 31-41；`detect_backend` @ 43-50；`create_team` @ 52-86；`get_team` @ 88-97；`get_task_store` @ 99-108；`get_mailbox` @ 110-119；`register_member` @ 121-134；`set_member_idle` @ 136-152；`register_inprocess_handle` @ 154-155；`register_pane_id` @ 157-158；`get_pane_id` @ 160-161；`delete_team` @ 163-201；`get_team_for_teammate` @ 203-210；`on_teammate_completed` @ 212-221；`_kill_pane` @ 223-229；`_cleanup_worktree` @ 231-245；`_remove_dir` @ 247-）
+- 依赖任务: T1, T2, T3, T4, T5, T6
+- 完成标准: `__init__` 七字段 `_teams / _task_stores / _mailboxes / _inprocess_handles / _pane_ids / _detected_backend / _teammate_team_map` 全初始化空 dict / None；`detect_backend` 第一次后缓存到 `_detected_backend`；`create_team` 链 `detect_backend → unique_team_name → mkdir → AgentTeam(...).save → SharedTaskStore.init_empty → Mailbox` 并缓存三个字典；`register_member` 同时 `AgentNameRegistry.register` + 写 `_teammate_team_map`；`set_member_idle` 翻 is_active 并写 idle 通知到 Lead 邮箱；`delete_team` 先校验全员 `is_active is not False` 必须 idle，否则抛 `TeamError`，通过后遍历清 name registry / handle.cancel / `_kill_pane` / git worktree remove / trace_manager.remove，最后 `mailbox.cleanup_all` + 删目录 + 弹三个缓存。
+- [ ] 完成
+
+## T11: 实现 Agent._consume_mailbox 接入
+- 影响文件: `RooCode/agent.py`（`self.coordinator_mode / self.team_name / self._team_manager` 字段 @ 324-326；`_consume_mailbox` @ 718-733；`run_to_completion` 主循环钩入 @ 433 + @ 957；`coordinator_mode` 传 `build_system_prompt` @ 471 + @ 937）
+- 依赖任务: T2, T10
+- 完成标准: `Agent.__init__` 加 `self.coordinator_mode: bool = False / self.team_name: str = "" / self._team_manager: Any = None` 三字段；`_consume_mailbox(conversation)` 在 `team_name` 和 `_team_manager` 都非空时取 `team_manager.get_mailbox(team_name).consume(self.agent_id)`；每条消息前缀 `[Message from <sender>] ` 或 `[<message_type> from <sender>] ` 后 `conversation.add_user_message`；异常吞掉记 `log.debug`；在 `run_to_completion` 主循环开头（每轮迭代前）和 `iterate_once` 开头都调一次。
+- [ ] 完成
+
+## T12: 实现 coordinator 系统提示词 + 工具过滤
+- 影响文件: `RooCode/teams/coordinator.py`（`is_coordinator_mode` @ 7-11；`match_session_mode` @ 14-36；`get_coordinator_system_prompt` @ 39-；`get_coordinator_user_context`）；`RooCode/agents/tool_filter.py`（`COORDINATOR_MODE_ALLOWED_TOOLS` 12 项 @ 66-79；`TEAMMATE_COORDINATION_TOOLS` 5 项 @ 50-56；`IN_PROCESS_TEAMMATE_ALLOWED_TOOLS` @ 58-64；`apply_coordinator_filter` @ 187-193；`build_teammate_tools` @ 129-184）
+- 依赖任务: T5, T10
+- 完成标准: `is_coordinator_mode(enable_flag)` 双锁判定（flag false 直接 false；flag true 时读 `RooCode_COORDINATOR_MODE` env 三档 `1/true/yes`）；`match_session_mode` 实现恢复会话时的 env var 同步；`get_coordinator_system_prompt` 输出含 `Research / Synthesis / Implementation / Verification` 四阶段、`<task-notification>` XML 格式、`based on your findings` anti-pattern；`COORDINATOR_MODE_ALLOWED_TOOLS = {Agent, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate, TeamCreate, TeamDelete, ReadFile, Glob, Grep, Bash}` 12 项（写工具 `WriteFile / EditFile` 被排除）；`apply_coordinator_filter(registry)` 把 registry 筛到白名单；`build_teammate_tools` 按 backend 类型分流：in-process 严格白名单 `IN_PROCESS_TEAMMATE_ALLOWED_TOOLS`，pane 模式只剔除 `TeamCreate` 和 `TeamDelete`。
+- [ ] 完成
+
+## T13: 实现 SendMessageTool / TeamCreateTool / TeamDeleteTool 三个工具
+- 影响文件: `RooCode/tools/send_message.py`（`SendMessageParams` @ 16-21；`VALID_MESSAGE_TYPES` @ 24；`SendMessageTool` @ 27-；`execute` @ 51-109；`_wake_pane` @ 111-119；`_wake_pane_members` @ 121-123）；`RooCode/tools/team_create.py`（`TeamCreateParams` @ 14-16；`TeamCreateTool` @ 19-85）；`RooCode/tools/team_delete.py`（`TeamDeleteParams` @ 14-15；`TeamDeleteTool` @ 18-53）
+- 依赖任务: T2, T5, T10, T12
+- 完成标准:
+ - `SendMessageTool.execute`：先校验 `message_type in VALID_MESSAGE_TYPES`，`text` 类型必须有 `summary`；`to == "*"` 走 broadcast（member_ids 不含 self，添加 lead_agent_id 如果 self 不是 lead）；否则 `AgentNameRegistry.instance().resolve(to)` 解析后 `mailbox.write`；写完调 `_wake_pane(target_id)` 唤醒 pane 后端；非法 to 返 IsError `Cannot resolve recipient '...'`。
+ - `TeamCreateTool.execute`：先 `team_manager.detect_backend` 不通过返 IsError；通过后 `team_manager.create_team`；如 `is_coordinator_mode(enable_coordinator_mode)` 返 true 则 `parent_agent.coordinator_mode = True`、`parent_agent._full_registry = parent_agent.registry`、`parent_agent.registry = apply_coordinator_filter(registry)`，输出附 "Coordinator Mode activated" 提示。
+ - `TeamDeleteTool.execute`：调 `team_manager.delete_team` 捕获 `TeamError` 返 IsError；如 `parent_agent.coordinator_mode` 为 true 则 `parent_agent.registry = parent_agent._full_registry` 恢复并清零 flag，输出附 "Coordinator Mode deactivated" 提示。
+- [ ] 完成
+
+## T14: 实现 AgentTool._execute_as_teammate（team_name 分支）
+- 影响文件: `RooCode/tools/agent_tool.py`（`AgentToolParams.team_name` 字段 @ 28；`TEAMMATE_ADDENDUM` 常量 @ 38；`AgentTool.__init__` 加 `team_manager` 参数 @ 72；`_team_manager` 字段 @ 81；`execute` 入口分支 @ 86-87；`_execute_as_teammate` @ 246-414）
+- 依赖任务: T10, T12, T13（ch13/ch14 的 AgentTool / WorktreeManager）
+- 完成标准:
+ - `AgentToolParams` 加 `team_name: str | None = None` 字段；
+ - `AgentTool.__init__` 加 `team_manager` 关键字参数和 `_team_manager` 实例字段；
+ - `execute` 入口看到 `p.team_name` 非空时优先走 `_execute_as_teammate`（先于 fork / sync / async 分发）；
+ - `_execute_as_teammate`：校验 team_manager / worktree_manager 配置、`team_manager.get_team(team_name)` 不存在返 IsError；base_name 同名冲突自动加 `-2/-3/...`；可选解析 `subagent_type`，无 type + enable_fork 走 `build_forked_messages` 否则用空白 builtin AgentDef；`worktree_manager.create(f"team-{team_name}/{teammate_name}", "HEAD")` 建独立 wt；`detect_backend` 决定后端；`build_teammate_tools` 按 backend 构造工具池；用 `AgentClass(agent_id, registry, ...)` 创建 sub-agent 注入 `TEAMMATE_ADDENDUM`；`AgentNameRegistry.instance().register(teammate_name, agent_id)`；构造 `TeammateInfo` 后 `team_manager.register_member`；按 backend 分发 in-process（`spawn_inprocess_teammate`）或 pane（`_spawn_pane_teammate`）。
+- [ ] 完成
+
+## T15: app.py 注册三件套 + 注入 team_manager
+- 影响文件: `RooCode/app.py`（`RooCodeApp.__init__` 加 `teammate_mode / enable_coordinator_mode` 参数 @ 519-520；`_teammate_mode / _enable_coordinator_mode` 字段 @ 530-531；team 系统设置块 @ 730-762；`agent._team_manager = team_manager` 注入 @ 801；`on_teammate_completed` 回调 @ 1287-1288；shutdown 清理 @ 1592-1598）；`RooCode/__main__.py`（`teammate_mode / enable_coordinator_mode` 透传 `RooCodeApp` @ 57-58）；`RooCode/config.py`（`AppConfig.teammate_mode` / `enable_coordinator_mode` 字段 + load_config 校验 `teammate_mode in {"", "in-process"}`）
+- 依赖任务: T11, T13, T14
+- 完成标准:
+ 1. `RooCodeApp.__init__` 加 `teammate_mode: str = ""` 和 `enable_coordinator_mode: bool = False` 参数；
+ 2. 在 AgentTool 注册之前 `self.team_manager = TeamManager(worktree_manager, trace_manager)`；
+ 3. AgentTool 构造时传 `team_manager=self.team_manager`；
+ 4. 注册 `TeamCreateTool(team_manager, parent_agent, teammate_mode, is_interactive=True, enable_coordinator_mode)`；
+ 5. 注册 `TeamDeleteTool(team_manager, parent_agent)`；
+ 6. 注册 `SyntheticOutputTool()`；
+ 7. `self.agent._team_manager = self.team_manager` 写回主 Agent；
+ 8. 后台 task 完成回调里调 `self.team_manager.on_teammate_completed(task.agent.agent_id)`；
+ 9. shutdown 时遍历所有团队强制 `set_member_active(False)` 后 `delete_team` 释放资源；
+ 10. `RooCode/__main__.py main()` 把 `config.teammate_mode` / `config.enable_coordinator_mode` 透传 `RooCodeApp`；
+ 11. `config.py` 加两个字段及 `teammate_mode` 校验（合法值仅 `""` 和 `"in-process"`）。
+- [ ] 完成
+
+## T16: 端到端验证
+- 影响文件: 无（仅运行验证）
+- 依赖任务: T1-T15
+- 完成标准:
+ - `ruff check RooCode/teams RooCode/tools/team_create.py RooCode/tools/team_delete.py RooCode/tools/send_message.py` 通过；
+ - `pytest tests/test_teams.py -v` 通过（覆盖 10 大类 30+ 用例：TestModels 7 + TestSharedTaskStore 6 + TestMailbox 5 + TestAgentNameRegistry 4 + TestBackendDetect 6 + TestToolFilter 3 + TestCoordinatorMode 11 + TestConfigExtensions 3 + TestTranscript 2 + TestAgentCoordinatorIntegration 3）；
+ - `pytest tests/test_subagent.py -v` 仍全部通过（确保 AgentTool 改造未破坏 ch13 功能）；
+ - 主流程接线验证：`grep -n "TeamManager\|TeamCreateTool\|TeamDeleteTool\|team_manager" RooCode/app.py` 命中至少 8 处；`grep -n "_consume_mailbox\|_team_manager\|coordinator_mode" RooCode/agent.py` 看到主 Agent 三处接入；`grep -n "_execute_as_teammate" RooCode/tools/agent_tool.py` 命中入口分发 + 函数体。
+- [ ] 完成
+
+## 进度
+- [ ] T1 / [ ] T2 / [ ] T3 / [ ] T4 / [ ] T5 / [ ] T6 / [ ] T7 / [ ] T8 / [ ] T9 / [ ] T10 / [ ] T11 / [ ] T12 / [ ] T13 / [ ] T14 / [ ] T15 / [ ] T16
+
+
+
+
+# ch15: AgentTeam Checklist
+
+> 所有条目可勾选、可观测。验收方式写在条目后面括号中。验收：已通过验证的项均勾选。
+
+## 1. 实现完整性
+
+- [ ] 枚举 `BackendType` 在 `RooCode/teams/models.py:10-13` 含三档常量 `TMUX="tmux" / ITERM2="iterm2" / IN_PROCESS="in-process"`
+- [ ] dataclass `TeammateInfo` 在 `RooCode/teams/models.py:16-31` 7 字段含 `name / agent_id / agent_type / model / worktree_path / backend_type / is_active`，`is_active: bool | None = None` 三值语义
+- [ ] dataclass `AgentTeam` 在 `RooCode/teams/models.py:40-102` 含 `members: list[TeammateInfo]`、`get_member` 同时按 name 和 agent_id 双向查找、`set_member_active` / `all_idle` / `active_members` / `save` / `load` 全方法
+- [ ] `resolve_team_dir` / `unique_team_name` 在 `RooCode/teams/models.py:105-117`，落到 `~/.RooCode/teams/<slug>/`，同名冲突自动加 `-2/-3/...` 后缀
+- [ ] `MailboxMessage` dataclass 在 `RooCode/teams/mailbox.py:11-27` 8 字段，`message_type` 注释三档 `text | shutdown_request | shutdown_response`
+- [ ] `Mailbox` 在 `RooCode/teams/mailbox.py:30-102` 实现单文件单消息模型 `<base>/<agent_id>/<timestamp>_<id>.json`，`write / read / consume / broadcast / cleanup / cleanup_all` 六个方法齐全
+- [ ] `create_message` 在 `RooCode/teams/mailbox.py:105-122` 自动填 `uuid.uuid4().hex[:12]` 和 `time.time()`
+- [ ] `BackendDetectionError` + `detect_backend` 在 `RooCode/teams/backend_detect.py:9-51` 实现优先级链，失败抛错而非静默回退
+- [ ] `SharedTask` + `SharedTaskStore` 在 `RooCode/teams/shared_task.py:9-` 实现 JSON 文件 `{"next_id", "tasks": [...]}` 存储和 `create / get / list_tasks / update / init_empty` 五方法
+- [ ] `AgentNameRegistry` 单例在 `RooCode/teams/registry.py:6-40` 线程安全 double-checked locking，`resolve` 同时支持 name 和 agent_id 反查
+- [ ] `InProcessTeammateHandle` + `spawn_inprocess_teammate` 在 `RooCode/teams/spawn_inprocess.py:14-56` 用 `asyncio.create_task` 起协程；handle.done / result / cancel 三属性
+- [ ] `build_cli_command` 在 `RooCode/teams/spawn_tmux.py:32-56` 输出 `RooCode_TEAM_NAME=X RooCode_TEAMMATE_NAME=Y RooCode_MAILBOX_DIR=Z RooCode -p --work-dir <wt> '<prompt>'`，prompt 内单引号转义为 `'\''`
+- [ ] `spawn_tmux_teammate` 在 `RooCode/teams/spawn_tmux.py:59-108` 三级 fallback（split-window → new-window → new-session）
+- [ ] `kill_pane` / `send_keys_to_pane` 在 `RooCode/teams/spawn_tmux.py:111-122` best-effort 静默失败
+- [ ] `spawn_iterm2_teammate` 在 `RooCode/teams/spawn_iterm2.py:31-58` 复用 `build_cli_command`，通过 `it2 split-pane` 创建 pane
+- [ ] `save_transcript / load_transcript` 在 `RooCode/teams/transcript.py:67-92` 序列化 `ConversationManager.history` 含 tool_uses / tool_results 块到 `<team_dir>/transcripts/<agent_id>.json`
+- [ ] `TeamManager` 在 `RooCode/teams/manager.py:31-201` 7 内部字典 + 13 个公开方法齐全；`__init__` 接受 `worktree_manager` 和 `trace_manager`；`_detected_backend` 第一次后缓存
+- [ ] `delete_team` 在 `RooCode/teams/manager.py:163-201` 先校验 `is_active is not False` 必须 idle，否则抛 `TeamError`
+- [ ] `COORDINATOR_MODE_ALLOWED_TOOLS` 在 `RooCode/agents/tool_filter.py:66-79` 含 12 项 `{Agent, SendMessage, TaskCreate, TaskGet, TaskList, TaskUpdate, TeamCreate, TeamDelete, ReadFile, Glob, Grep, Bash}`（写工具 `WriteFile / EditFile` 被排除）
+- [ ] `IN_PROCESS_TEAMMATE_ALLOWED_TOOLS` 在 `RooCode/agents/tool_filter.py:58-64` 是 `ASYNC_AGENT_ALLOWED_TOOLS | TEAMMATE_COORDINATION_TOOLS | {CronCreate, CronDelete, CronList}` 联合
+- [ ] `build_teammate_tools` 在 `RooCode/agents/tool_filter.py:129-184` 按 backend 类型分流：in-process 严格白名单、pane 模式只剔除 `TeamCreate` 和 `TeamDelete`
+- [ ] `apply_coordinator_filter` 在 `RooCode/agents/tool_filter.py:187-193` 把 registry 筛到 `COORDINATOR_MODE_ALLOWED_TOOLS`
+- [ ] `get_coordinator_system_prompt` 在 `RooCode/teams/coordinator.py:39-` 输出含 `Research / Synthesis / Implementation / Verification` 四阶段、`<task-notification>` XML 格式、`based on your findings` anti-pattern
+- [ ] `SendMessageTool` 在 `RooCode/tools/send_message.py:27-123` 实现 `to / message / summary / message_type / metadata` 五参数；`to == "*"` 走 broadcast；`text` 类型必须有 `summary`
+- [ ] `TeamCreateTool` 在 `RooCode/tools/team_create.py:19-85` 实现 `team_name + description`；Coordinator Mode 激活时备份 `_full_registry`
+- [ ] `TeamDeleteTool` 在 `RooCode/tools/team_delete.py:18-53` 实现 `team_name`；Coordinator Mode 还原 `_full_registry`
+- [ ] `AgentTool._execute_as_teammate` 在 `RooCode/tools/agent_tool.py:246-414` 处理 `team_name != None` 分支，含 worktree 创建 / build_teammate_tools / register_member / spawn 分发
+
+## 2. 接入完整性（必查，杜绝死代码）
+
+- [ ] `grep -n "TeamManager" RooCode/app.py` 在 `RooCode/app.py:731-735` 找到导入和 `self.team_manager = TeamManager(worktree_manager, trace_manager)` 创建
+- [ ] `grep -n "TeamCreateTool\|TeamDeleteTool" RooCode/app.py` 在 `RooCode/app.py:749-762` 找到两个工具注册点
+- [ ] `agent_tool = AgentTool(..., team_manager=self.team_manager)` 注入点在 `RooCode/app.py:737-746`
+- [ ] `self.agent._team_manager = self.team_manager` 注入点在 `RooCode/app.py:801`
+- [ ] `self.team_manager.on_teammate_completed(task.agent.agent_id)` 在 `RooCode/app.py:1287-1288` 后台任务完成回调
+- [ ] shutdown 清理在 `RooCode/app.py:1592-1598` 遍历所有团队强制 set_member_active(False) 后 delete_team
+- [ ] `RooCode/__main__.py:57-58` 把 `config.teammate_mode` / `config.enable_coordinator_mode` 透传 `RooCodeApp`
+- [ ] `Agent.__init__` 在 `RooCode/agent.py:324-326` 声明 `self.coordinator_mode / self.team_name / self._team_manager` 三字段
+- [ ] `Agent._consume_mailbox` 在 `RooCode/agent.py:718-733` 实现；`RooCode/agent.py:433 + :957` 在主循环开头钩入
+- [ ] `Agent.run_to_completion` 在 `RooCode/agent.py:471 + :937` 把 `coordinator_mode=self.coordinator_mode` 传给 `build_system_prompt`
+- [ ] `AgentTool.execute` 入口分支在 `RooCode/tools/agent_tool.py:86-87` 看到 `p.team_name` 非空时优先走 `_execute_as_teammate`
+- [ ] `AgentTool.__init__` 接受 `team_manager` 参数在 `RooCode/tools/agent_tool.py:72`，写入 `self._team_manager` 在 `:81`
+
+## 3. 编译与测试
+
+- [ ] `ruff check RooCode/teams RooCode/tools/team_create.py RooCode/tools/team_delete.py RooCode/tools/send_message.py` 无错误
+- [ ] `pytest tests/test_teams.py -v` 通过（覆盖至少 30 个用例：TestModels 7 个 / TestSharedTaskStore 6 个 / TestMailbox 5 个 / TestAgentNameRegistry 4 个 / TestBackendDetect 6 个 / TestToolFilter 3 个 / TestCoordinatorMode 11 个 / TestConfigExtensions 3 个 / TestTranscript 2 个 / TestAgentCoordinatorIntegration 3 个）
+- [ ] `pytest tests/test_subagent.py -v` 全部通过（确保 AgentTool 改造未破坏 ch13）
+- [ ] `pytest tests/test_agent.py -v` 全部通过（确保 Agent.__init__ 新字段未破坏现有用例）
+- [ ] 测试运行不在用户主目录残留 `~/.RooCode/teams/` 目录（fixture 用 `patch("RooCode.teams.models.Path.home", return_value=Path(tmp_dir))` 重定向）
+
+## 4. 端到端验证
+
+- [ ] 注册路径：`RooCodeApp.__init__` 在 `RooCode/app.py:730-762` 创建 `TeamManager` 并把 `TeamCreate / TeamDelete / SendMessage` 三件套放入 registry；用户向 Lead 说 "create a team to refactor X" → LLM 调 `TeamCreate(team_name="refactor-X")` → `detect_backend()` 选模式 → Output 返回 `Team refactor-X created successfully. Backend: ... Config: ~/.RooCode/teams/refactor-x/config.json`
+- [ ] Spawn 路径：Lead 继续说 "spawn alice to do data layer" → LLM 调 `Agent(team_name="refactor-X", name="alice", prompt="...")` → `AgentTool.execute` 在 `RooCode/tools/agent_tool.py:86-87` 识别 `team_name` 分支调 `_execute_as_teammate` → `worktree_manager.create(f"team-refactor-X/alice")` → `build_teammate_tools` → `spawn_inprocess_teammate` / `spawn_tmux_teammate` / `spawn_iterm2_teammate` 按 backend 分发 → 队员开始干活
+- [ ] 通信路径：队员 alice 通过 `SendMessage(to="bob", message="...", summary="...")` 给 bob 写 mailbox → `AgentNameRegistry.resolve("bob")` 拿到 target_id → `mailbox.write(target_id, msg)` → `_wake_pane(target_id)`（pane 后端需要）→ bob 下一轮 `_consume_mailbox` 收到消息作为 user message
+- [ ] Lead 感知路径：每个队员后台 task 完成时 `app.py:1287-1288` 调 `team_manager.on_teammate_completed(agent_id)` → 找到所在团队后 `set_member_idle(team_name, name)` → 翻 `is_active=False` + 写一条 `Teammate '<name>' is now idle (run_to_completion finished).` 到 Lead 邮箱 → Lead 下一轮 `_consume_mailbox` 注入对话
+- [ ] Coordinator Mode 路径：启用 `enable_coordinator_mode=True` 且 `RooCode_COORDINATOR_MODE=1` → `TeamCreateTool.execute` 把 `parent_agent.coordinator_mode = True / _full_registry 备份 / registry = apply_coordinator_filter(registry)` → Lead 每轮工具集只剩 12 项白名单；调 `WriteFile` / `EditFile` 会找不到工具被拒绝；`TeamDelete` 清空团队后恢复 `_full_registry`
+- [ ] Tmux 后端：`TMUX` env 非空时 `detect_backend` 返 `BackendType.TMUX` → `spawn_tmux_teammate` 用 `build_cli_command` 拼出 `RooCode_TEAM_NAME=refactor-X RooCode_TEAMMATE_NAME=alice RooCode_MAILBOX_DIR=... RooCode -p --work-dir /tmp/wt 'prompt'` → tmux send-keys 启动子进程 → 子进程加载同一份 mailbox 目录开始 _consume_mailbox 轮询
+- [ ] iTerm2 后端：`TERM_PROGRAM=iTerm.app` 且 `shutil.which("it2")` 非空且不在 tmux 时 `detect_backend` 返 `BackendType.ITERM2` → `spawn_iterm2_teammate` 用 `it2 split-pane --command "/bin/zsh -c '<cmd>'"` 创建 pane
+- [ ] 关闭路径：`TeamDelete(team_name="refactor-X")` → `team_manager.delete_team` → 校验全员 idle → 遍历每个 member 清 name registry / cancel handle / kill pane / git worktree remove / trace_manager.remove → cleanup mailbox + 删团队目录 → 弹出 `_teams / _task_stores / _mailboxes` 三个缓存 → 如 Lead 在 Coordinator Mode 则恢复 `_full_registry`
+
+## 5. 文档
+
+- [ ] `docs/python/ch15/spec.md` 已写
+- [ ] `docs/python/ch15/tasks.md` 已写，16 个 T 全部勾完
+- [ ] `docs/python/ch15/checklist.md` 已写并逐项验收
+- [ ] commit 信息标注 `ch15` 与三件套关闭状态（待用户确认后由人或 CI 触发）

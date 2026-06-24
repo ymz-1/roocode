@@ -1,0 +1,13 @@
+config.yaml
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.idea/
+.vscode/
+.RooCode/
+.claude/
+CLAUDE.md

@@ -1,0 +1,224 @@
+# ch06: 权限系统 Spec
+
+## 1. 背景
+
+工具系统（ch03）开放了 Bash 和写文件能力，Agent Loop（ch04）允许模型自主决策调谁。没有权限层，模型一句话就能 `rm -rf /` 或者写到项目目录之外。一个生产级 Coding Agent 的最低安全门槛是“拦住明显危险的操作 + 把不熟悉的操作交给用户决定”。本章把这条防御线做出来：明显错的直接拦、明显对的直接放，剩下的让规则 / 模式 / HITL 来决定。
+
+## 2. 目标
+
+对外提供 `RooCode.permissions.PermissionChecker`：调用者构造好 `DangerousCommandDetector` + `PathSandbox` + `RuleEngine` + `PermissionMode`，对任意 `RooCode.tools.base.Tool` + `arguments` 调一次 `check(...)`，拿回 `Decision(effect, reason)`。Agent Loop 根据这个 `Decision` 决定直接执行 / 直接拒绝 / 走 HITL（产出 `PermissionRequest` 事件，由 TUI 渲染并交还 `PermissionResponse`）。权限模式覆盖 default / acceptEdits / plan / bypassPermissions / custom / dontAsk 六种，TUI 用 Shift+Tab 或 `/mode` 切换；Plan 模式拥有特殊豁免分支。HITL 用户选「Allow Always」时把规则 append 到本地 YAML 规则文件。
+
+## 3. 功能需求
+
+- F1: 提供权限模式枚举 `PermissionMode`（default / acceptEdits / plan / bypassPermissions / custom / dontAsk）与模式 × 工具类别（`read` / `write` / `command`）的决策矩阵 `_MODE_MATRIX`，对外暴露 `mode_decide(mode, category)` 查矩阵。
+- F2: Layer 1 危险命令检测：`DangerousCommandDetector.detect(command)` 用硬编码的 8 条正则覆盖 `rm -rf /` 类删除、磁盘格式化、`dd if=...of=/dev/`、`chmod -R 777 /`、fork bomb、`curl | sh` / `wget | sh` 远程执行、`> /dev/sd` 设备写入。命中即返回 `(True, reason)`，调用方据此拒绝。
+- F3: Layer 1 安全命令白名单：维护 `_SAFE_COMMANDS` 只读 Bash 命令前缀集合（`ls` / `pwd` / `cat` / `git status` / `git diff` / `go version` / `npm -v` 等）；`is_safe_command(command)` 检查命令前缀且不含 `|` / `;` / `&&` / `>` / `$(` / 反引号时直接放行。
+- F4: Layer 2 路径沙箱 `PathSandbox`：构造时把 `project_root` + `tempfile.gettempdir()` + `extra_allowed` 全部 `Path.resolve()` 后存入 `_allowed_roots`；`check(path)` 对入参做 `expanduser` + 绝对化 + `resolve(strict=True)`（解析 symlink）后逐 root 做 `Path.relative_to` 判定；如果路径不存在则回退到对父目录做 `resolve` 再拼接，支持新文件的预检。
+- F5: Layer 3 规则引擎 `RuleEngine`：管理 user / project / local 三层 YAML 规则文件，路径优先级 user < project < local（local 覆盖 project 覆盖 user）；单文件内按 LIFO 匹配；`Rule(tool_name, pattern, effect)` 用 `fnmatch` 做 glob 匹配主参数；`evaluate(tool_name, content)` 命中返回 `"allow"` / `"deny"`，未命中返回 `None`；`append_local_rule(rule)` 写回本地规则文件。
+- F6: 规则语法 `ToolName(pattern)` 用 `_RULE_RE = re.compile(r"^(\w+)\((.+)\)$")` 解析；`effect` 仅允许 `"allow"` / `"deny"`；YAML 列表结构 `[{rule: ..., effect: ...}, ...]`。
+- F7: 内容字段提取 `extract_content(tool_name, arguments)`：`_CONTENT_FIELDS` 表把六个核心工具的「主参数字段」映射出来（Bash → `command`、ReadFile / WriteFile / EditFile → `file_path`、Glob / Grep → `pattern`），未识别工具返回空字符串。
+- F8: `PermissionChecker.check(tool, arguments)` 按固定顺序逐层判定：Plan 模式豁免（特殊工具 + plan 文件写入）→ 安全命令直放 → 危险命令直拒 → 路径沙箱 → 规则引擎 → 模式矩阵兜底。Plan 模式下 `Agent` / `ToolSearch` / `AskUserQuestion` 与 plan 文件自身写入直接放行。
+- F9: 自学习：HITL 用户选 `PermissionResponse.ALLOW_ALWAYS` 时，Agent 在执行前把当前 `tool_name` + 主参数（超过 60 字符截断 + `*` 通配）包成 `Rule` 调 `rule_engine.append_local_rule(rule)`，写到本地规则文件。
+
+## 4. 非功能需求
+
+- N1: 危险命令模式必须硬编码进 `RooCode/permissions/dangerous.py` 的 `_DANGEROUS_PATTERNS`，不依赖外部下载或环境变量注入，避免被攻击者绕过。
+- N2: 路径沙箱必须始终包含项目根 + `tempfile.gettempdir()`；额外路径在 `__init__` 时一次性 `Path.resolve()`，沙箱检查时再 `resolve(strict=True)` 解析符号链接，防止 symlink 换路径逃逸。
+- N3: 规则文件解析必须在 YAML 语法错误 / 文件不存在 / 非列表结构 / 单条坏规则时静默跳过，不让单个坏规则导致整套规则失效（`_load_rules_file` 用 `try/except yaml.YAMLError, OSError` 兜底）。
+- N4: `PermissionChecker.check` 是无副作用纯函数（除规则文件磁盘读），只读，不修改任何 in-memory 状态。
+- N5: Plan 模式的工具豁免与 plan 文件豁免分支必须早于路径沙箱检查，避免 plan 模式下写 plan 文件被沙箱误拦。
+- N6: HITL 链路必须是异步事件流：`Agent._execute_tool` 用 `asyncio.Future[PermissionResponse]` + `yield PermissionRequest(...)` 把决策权交给 TUI，TUI `set_result` 后 Agent 才继续，避免阻塞 Agent loop。
+
+## 5. 设计概要
+
+- 核心数据结构:
+ - `DecisionEffect = Literal["allow", "deny", "ask"]` 与 `Decision(effect, reason)`（dataclass）。
+ - `PermissionMode(str, Enum)` 六态枚举 + `_MODE_MATRIX[mode][category] -> effect`。
+ - `PathSandbox`：持有已 `resolve` 的 `_allowed_roots: list[Path]`。
+ - `Rule(tool_name, pattern, effect)`（frozen dataclass）+ `RuleEngine(user_path, project_path, local_path)`。
+ - `PermissionChecker(detector, sandbox, rule_engine, mode)` + `plan_file_path` 字段。
+- 主流程（一次 `check` 调用）:
+ - `extract_content(tool.name, arguments)` 抽出主参数。
+ - Plan 模式分支：白名单工具或 plan 文件写入 → `Decision("allow", ...)`。
+ - 命令类工具：先 `is_safe_command` 直放；再 `detector.detect` 直拒。
+ - 读 / 写工具：content 非空时走 `sandbox.check`。
+ - 走 `rule_engine.evaluate`，命中按 effect 决定。
+ - 落到 `mode_decide(self.mode, tool.category)` 兜底（`"allow"` / `"deny"` / `"ask"`）。
+- 调用链:
+ - `RooCodeApp._build_agent` 装配 → 构造 `PermissionChecker` + `PathSandbox` + `RuleEngine` → 传给 `Agent`。
+ - `Agent._execute_tool` 执行工具前 → `self.permission_checker.check(...)` → `deny` 返回 `ToolResult(is_error=True)` / `ask` `yield PermissionRequest(...)` 走 HITL / `allow` 继续。
+ - HITL 选 `ALLOW_ALWAYS` → `extract_content` + 截断 → `rule_engine.append_local_rule(rule)` 写本地。
+ - `/plan` 命令切到 `PermissionMode.PLAN` + Agent 自动生成 `_plan_path_cache` 设置 `permission_checker.plan_file_path`；`/do` 通过 `PlanChoice.YOLO` / `PlanChoice.MANUAL` 还原模式。
+- 与其他模块的交互:
+ - 依赖 `RooCode.tools.base.Tool`（`name`、`category` 字段）。
+ - 依赖 `PyYAML` 做规则文件序列化。
+ - 被 `RooCode.agent.Agent`、`RooCode.app.RooCodeApp`、`RooCode.permission_dialog.InlinePermissionWidget` 直接使用；子 Agent（`RooCode.agents.fork`）继承父 Agent 的 `permission_checker`。
+
+## 6. Out of Scope
+
+- 不实现 LLM 分类器；本章纯静态规则。
+- 不实现 PowerShell 危险命令检测，目前只覆盖 Bash。
+- 不持久化 user / project 级别规则文件的写入，只写 local 规则文件。
+- 不实现规则文件热重载（每次 `evaluate` 都读盘）。
+- 不实现规则解释 UI 或可视化调试器。
+- 不实现 Windows ACL / Linux capabilities 等 OS 级沙箱。
+
+## 7. 完成定义
+
+见 [checklist.md](checklist.md)，所有条目勾上即完成。
+
+
+
+# ch06: 权限系统 Tasks
+
+> 任务粒度: 每个任务可在一次会话内完成，可独立交付。本章为验收，所有任务已在 `origin/python` 分支落地。
+
+## T1: 定义决策与模式枚举
+- 影响文件: `RooCode/permissions/modes.py:1-31`
+- 依赖任务: 无
+- 完成标准: `DecisionEffect = Literal["allow", "deny", "ask"]`（modes.py:8）；`PermissionMode(str, Enum)` 六态 `DEFAULT/ACCEPT_EDITS/PLAN/BYPASS/CUSTOM/DONT_ASK`（modes.py:11-17）；`_MODE_MATRIX` 决策表 6×3 全部填齐（modes.py:20-27）；`mode_decide(mode, category)` 直接索引矩阵（modes.py:30-31）。
+
+## T2: 实现 Layer 1 危险命令检测
+- 影响文件: `RooCode/permissions/dangerous.py:5-15, 49-56`
+- 依赖任务: 无
+- 完成标准: `_DANGEROUS_PATTERNS: list[tuple[re.Pattern, str]]` 8 条核心模式（`rm -rf /`、`mkfs.`、`dd if=...of=/dev/`、`chmod -R 777 /`、fork bomb `:()\{ :|:& \};:`、`curl|sh`、`wget|sh`、`> /dev/sd`，dangerous.py:5-15）；`DangerousCommandDetector.__init__` 支持 `extra_patterns` 注入；`detect(command)` 用 `pattern.search` 命中即返回 `(True, reason)`，否则 `(False, "")`（dangerous.py:49-56）。
+
+## T3: 实现 Layer 1 安全命令白名单
+- 影响文件: `RooCode/permissions/dangerous.py:18-31, 34-44`
+- 依赖任务: 无
+- 完成标准: `_SAFE_COMMANDS` 列出 50+ 个只读命令前缀，覆盖 `ls / cat / git status / git log / go version / python --version` 等（dangerous.py:18-31）；`is_safe_command(command)` 先 `strip` 检查空字符串，再检查命令中不含 `|` / `;` / `&&` / `>` / `$(` / 反引号，再按精确匹配或 `startswith(safe + " ")` 命中前缀（dangerous.py:34-44）。
+
+## T4: 实现 Layer 2 路径沙箱
+- 影响文件: `RooCode/permissions/sandbox.py:7-46`
+- 依赖任务: 无
+- 完成标准: `PathSandbox.__init__(project_root, extra_allowed=None)` 把 `Path(project_root).resolve()` + `Path(tempfile.gettempdir()).resolve()` + 所有 extra `.resolve()` 后存入 `_allowed_roots`（sandbox.py:8-17）；`check(path)` 先 `expanduser`，相对路径相对 `project_root` 拼接，调 `resolve(strict=True)` 解析 symlink，路径不存在时回退到 `parent.resolve(strict=True) / name`（sandbox.py:23-34）；遍历 `_allowed_roots` 用 `relative_to` 判定，全 miss 返回 `(False, "路径 {path} 超出沙箱范围")`（sandbox.py:36-46）。
+
+## T5: 实现 Layer 3 规则引擎
+- 影响文件: `RooCode/permissions/rules.py:1-106`
+- 依赖任务: 无
+- 完成标准:
+ - `Effect = Literal["allow", "deny"]`、`Rule(tool_name, pattern, effect)` 用 `@dataclass(frozen=True)`、`Rule.matches(tool_name, content)` 用 `fnmatch` 做 glob（rules.py:11, 26-35）。
+ - `_RULE_RE = re.compile(r"^(\w+)\((.+)\)$")` 在 rules.py:13；`parse_rule(raw, effect)` 解析，非法语法 `raise ValueError`（rules.py:38-42）。
+ - `_CONTENT_FIELDS` 6 工具映射 + `extract_content(tool_name, arguments)`（rules.py:15-23, 45-49）。
+ - `_load_rules_file(path)` 处理不存在 / YAML 错 / 非列表 / 单条坏规则时静默跳过（rules.py:52-73）。
+ - `RuleEngine.__init__` 接收 `user_rules_path / project_rules_path / local_rules_path`（rules.py:76-84）；`_load_tiers` 顺序 user → project → local（rules.py:86-90）；`evaluate(tool_name, content)` 遍历每层用 `reversed(rules)` LIFO 匹配，找到 effect 立即返回（rules.py:92-97）。
+ - `append_local_rule(rule)` 自动 `parent.mkdir(parents=True, exist_ok=True)`，读出现有规则 append 后用 `yaml.dump` 全量重写（rules.py:99-106）。
+
+## T6: 实现 Decision 与 Plan 模式豁免
+- 影响文件: `RooCode/permissions/checker.py:1-92`
+- 依赖任务: T1~T5
+- 完成标准:
+ - `Decision(effect, reason)` 用 `@dataclass`（checker.py:14-17）；`_PLAN_MODE_ALLOWED_TOOLS = frozenset({"Agent", "ToolSearch", "AskUserQuestion"})`（checker.py:13）。
+ - `PermissionChecker.__init__(detector, sandbox, rule_engine, mode=PermissionMode.DEFAULT)` 初始化 `self.plan_file_path = ""`（checker.py:20-32）。
+ - `_is_plan_file(target_path)` 多策略：basename 落在 `.RooCode/plans/` 直放；否则 `os.path.abspath` 双向匹配 / basename 相等（checker.py:82-92）。
+
+## T7: 实现主入口 check
+- 影响文件: `RooCode/permissions/checker.py:34-80`
+- 依赖任务: T6
+- 完成标准: `check(tool, arguments)` 按 spec.md F8 的 6 步顺序执行：
+ 1. `extract_content` 抽 content（checker.py:35）。
+ 2. Plan 模式：白名单工具直放 / WriteFile / EditFile 落在 plan 文件直放（checker.py:38-44）。
+ 3. `tool.category == "command"` 时先 `is_safe_command` 直放（checker.py:47-48）。
+ 4. `tool.category == "command"` 时 `detector.detect(content)` 直拒（checker.py:51-54）。
+ 5. `tool.category in ("read", "write")` 且 content 非空 → `sandbox.check` 不通过直拒（checker.py:57-60）。
+ 6. `rule_engine.evaluate` 命中按 effect 决定（checker.py:63-67）。
+ 7. `mode_decide(self.mode, tool.category)` 兜底，返回 allow / deny / ask（checker.py:70-77）。
+ - 每个分支 `Decision.reason` 写明决策来源：`"Safe read-only command"` / `"危险命令拦截: ..."` / `"路径沙箱拦截: ..."` / `"权限规则放行"` / `"权限规则拒绝"` / `"权限模式 {mode} 放行/拒绝"` / `"需要用户确认"`。
+
+## T8: 接入 Agent Loop 的工具执行
+- 影响文件:
+ - `RooCode/agent.py:125-135` 定义 `PermissionResponse` 三态 + `PermissionRequest(tool_name, description, future)`。
+ - `RooCode/agent.py:292-305` `Agent.__init__` 接收 `permission_checker` 参数。
+ - `RooCode/agent.py:352-355` `set_permission_mode(mode)` 同时更新 checker。
+ - `RooCode/agent.py:476-478` Plan 模式给 `permission_checker.plan_file_path` 注入实际 plan 路径。
+ - `RooCode/agent.py:814-852` `_execute_tool` 调 `checker.check` → deny 返 `ToolResult(is_error=True)` / ask `yield PermissionRequest(...)` 等 future / `ALLOW_ALWAYS` 自动 append_local_rule。
+- 依赖任务: T7
+- 完成标准: 用户切模式 / Plan 模式注入 / 工具调用前权限检查 / HITL 选 `ALLOW_ALWAYS` 四条主路径全部接到 `PermissionChecker.check` 与 `RuleEngine.append_local_rule`。
+
+## T9: 接入 TUI 装配与模式切换
+- 影响文件:
+ - `RooCode/app.py:60-64` import `DangerousCommandDetector / PathSandbox / PermissionChecker / RuleEngine`。
+ - `RooCode/app.py:623-632` `RooCodeApp._build_agent` 构造 `PermissionChecker`，`RuleEngine` 注入 `user_rules_path=home/.RooCode/permissions.yaml` + `project_rules_path=work_dir/.RooCode/permissions.yaml` + `local_rules_path=work_dir/.RooCode/permissions.local.yaml`。
+ - `RooCode/app.py:985-994` `action_cycle_mode` 实现 Shift+Tab 切换。
+ - `RooCode/app.py:1341-1346` `/do` 命令 → `PlanChoice.YOLO / MANUAL` 还原模式。
+ - `RooCode/permission_dialog.py:11-15` `_PERM_OPTIONS` 三选项分别映射 `ALLOW / ALLOW_ALWAYS / DENY`。
+- 依赖任务: T8
+- 完成标准: TUI 启动后构造 Checker → Shift+Tab 循环模式 → `/plan` + `/do` 切 Plan ↔ Default/Bypass → `InlinePermissionWidget` 三选项与 `PermissionResponse` 对应。
+
+## T10: 端到端验证
+- 影响文件: 无（仅运行验证）
+- 依赖任务: T9
+- 完成标准:
+ - `ruff check RooCode/permissions/` 通过。
+ - `pytest tests/test_permissions.py -v` 全绿（覆盖 5 大测试类 + 6 个 e2e 异步测试，共 35+ 用例）。
+ - 手动场景:
+ 1. 默认模式下让 Agent 跑 `Bash(command="rm -rf /")` → `ToolResult.output` 含 `"Permission denied: 危险命令拦截: 递归强制删除根目录"`。
+ 2. 默认模式下让 Agent `ReadFile(file_path="/etc/passwd")` → 沙箱 Deny，错误信息含 `"沙箱"`。
+ 3. 默认模式下让 Agent `WriteFile` 到工作目录内 → 触发 `PermissionRequest`；TUI 选 `ALLOW_ALWAYS` → `.RooCode/permissions.local.yaml` 出现 `WriteFile(<path>*)` 规则；下次同路径写不再 Ask。
+ 4. `/plan` 进入 Plan 模式 → `WriteFile` 写非 plan 文件被 Deny；写 `_plan_path_cache` 指向的 plan 文件被 Allow。
+ 5. Shift+Tab 切到 `BYPASS` → `rm -rf /` 仍被 Deny（Layer 1 在模式矩阵之前，不可绕过）；普通 `WriteFile` 直接 Allow。
+
+## 进度
+- [ ] T1 决策 + 模式枚举
+- [ ] T2 危险命令检测
+- [ ] T3 安全命令白名单
+- [ ] T4 路径沙箱
+- [ ] T5 规则引擎
+- [ ] T6 Decision + Plan 豁免
+- [ ] T7 主入口 check
+- [ ] T8 接入 Agent Loop
+- [ ] T9 接入 TUI 装配
+- [ ] T10 端到端验证（ruff + pytest + Agent loop 与 TUI 调用链确认）
+
+
+
+# ch06: 权限系统 Checklist
+
+> 所有条目必须可勾选、可观测。验收方式写在每项后面的括号里。
+
+## 1. 实现完整性
+- [ ] 类型别名 `DecisionEffect = Literal["allow", "deny", "ask"]` 在 `RooCode/permissions/modes.py:8`（`grep -n "DecisionEffect" RooCode/permissions/modes.py`）
+- [ ] 枚举 `PermissionMode(str, Enum)` 与六态 `DEFAULT/ACCEPT_EDITS/PLAN/BYPASS/CUSTOM/DONT_ASK` 在 `RooCode/permissions/modes.py:11-17`
+- [ ] 决策矩阵 `_MODE_MATRIX` 在 `RooCode/permissions/modes.py:20-27`，6×3 共 18 格全填齐
+- [ ] `mode_decide(mode, category)` 在 `RooCode/permissions/modes.py:30-31`，直接索引矩阵
+- [ ] `_DANGEROUS_PATTERNS` 在 `RooCode/permissions/dangerous.py:5-15` 列出 8 条；`DangerousCommandDetector.detect` 在 `dangerous.py:49-56` 用 `pattern.search`
+- [ ] `_SAFE_COMMANDS` 在 `RooCode/permissions/dangerous.py:18-31` 列出 50+ 条；`is_safe_command` 在 `dangerous.py:34-44`，命令中含 `|;&&>$(` 反引号一律拒
+- [ ] `PathSandbox.__init__ / check` 在 `RooCode/permissions/sandbox.py:7-46`，默认包含 `tempfile.gettempdir()` 与 `project_root`，`check` 用 `resolve(strict=True)` 解 symlink
+- [ ] `Rule(tool_name, pattern, effect)` 用 `@dataclass(frozen=True)` 在 `RooCode/permissions/rules.py:26-35`，`matches` 用 `fnmatch`
+- [ ] `_RULE_RE = re.compile(r"^(\w+)\((.+)\)$")` 在 `RooCode/permissions/rules.py:13`，`parse_rule` 在 `rules.py:38-42` 非法语法 `raise ValueError`
+- [ ] `_CONTENT_FIELDS` 6 工具映射 + `extract_content` 在 `RooCode/permissions/rules.py:15-23, 45-49`
+- [ ] `RuleEngine` + `_load_tiers` + `evaluate` + `append_local_rule` 在 `RooCode/permissions/rules.py:76-106`，单层用 `reversed(rules)` 实现 LIFO
+- [ ] `Decision` dataclass + `_PLAN_MODE_ALLOWED_TOOLS = {"Agent", "ToolSearch", "AskUserQuestion"}` 在 `RooCode/permissions/checker.py:13-17`
+- [ ] `PermissionChecker.check` 主入口在 `RooCode/permissions/checker.py:34-80`，按 Plan 豁免 → 安全命令 → 危险命令 → 沙箱 → 规则 → 模式 6 步顺序判定
+- [ ] `_is_plan_file` 多策略匹配在 `RooCode/permissions/checker.py:82-92`：abspath 相等 / basename 相等 / 路径含 `.RooCode/plans/`
+- [ ] Plan 模式豁免分支早于沙箱检查（`checker.py:38-44`）
+- [ ] `RooCode/permissions/__init__.py:1-19` 导出 `Decision / DecisionEffect / DangerousCommandDetector / PathSandbox / PermissionChecker / PermissionMode / Rule / RuleEngine / extract_content / mode_decide / parse_rule`
+
+## 2. 接入完整性（必查，杜绝死代码）
+- [ ] `grep -rn "PermissionChecker(" RooCode/ --include="*.py"` 至少 1 处真实调用（`RooCode/app.py:623`）
+- [ ] `grep -rn "PathSandbox(" RooCode/ --include="*.py"` 至少 1 处（`RooCode/app.py:625`）
+- [ ] `grep -rn "RuleEngine(" RooCode/ --include="*.py"` Engine 构造在 App 装配（`RooCode/app.py:626-630`）；测试中多处构造（`tests/test_permissions.py`）
+- [ ] `grep -rn "permission_checker.check\b" RooCode/ --include="*.py"` 主流程调用方在 `RooCode/agent.py:815, 1066`（双路径：交互式 + 子 Agent）
+- [ ] `grep -rn "append_local_rule" RooCode/ --include="*.py"` 主流程调用方在 `RooCode/agent.py:852`
+- [ ] `grep -rn "PermissionMode\." RooCode/ --include="*.py"` 在 `RooCode/app.py:631, 855, 988, 994, 1341, 1346, 1636`、`RooCode/agent.py:305, 330, 354, 1073` 等至少 10 处使用，覆盖创建 / 切换 / 渲染各路径
+- [ ] `grep -rn "extract_content" RooCode/ --include="*.py"` 在 `RooCode/agent.py:848` HITL 自学习 + `RooCode/permissions/checker.py:35` 主流程 + `RooCode/permissions/rules.py:45` 定义共 3 处
+- [ ] 配置接入：`RooCode/app.py:626-630` 默认配置 `user_rules_path=home/.RooCode/permissions.yaml`、`project_rules_path=work_dir/.RooCode/permissions.yaml`、`local_rules_path=work_dir/.RooCode/permissions.local.yaml`
+- [ ] HITL 链路：`PermissionChecker.check` 返回 `effect="ask"` → `RooCode/agent.py:828-852` 通过 `PermissionRequest(tool_name, description, future)` 走 ch04 事件循环 → `RooCode/permission_dialog.py:11-15 InlinePermissionWidget` 渲染 3 选项 → 用户选 `ALLOW_ALWAYS` 时回灌 `append_local_rule`（`agent.py:847-852`）
+- [ ] 命令注册：`/mode` / `/plan` / `/do` 命令处理器在 `RooCode/commands/handlers/permission.py`、`plan.py`、`do.py`，用于切换 `PermissionMode`
+
+## 3. 编译与测试
+- [ ] `ruff check RooCode/permissions/` 无错误
+- [ ] `pytest tests/test_permissions.py -v` 全绿（覆盖 `TestDangerousCommandDetector` / `TestPathSandbox` / `TestRuleEngine` / `TestPermissionMode` / `TestPermissionChecker` 5 个测试类 + `test_e2e_dangerous_command_blocked_loop_continues` / `test_e2e_sandbox_blocks_outside_path` / `test_e2e_rule_allows_git` / `test_e2e_default_mode_write_triggers_ask` / `test_e2e_bypass_mode_allows_all` / `test_e2e_user_denies_operation` 6 个 e2e 异步测试）
+- [ ] `mypy RooCode/permissions/` 无类型错误（如配置启用）
+
+## 4. 端到端验证
+- [ ] TUI 启动并加载 provider 后 `RooCodeApp._build_agent` 构造 `PermissionChecker`（`RooCode/app.py:623-632`），传入 `Agent(permission_checker=checker, ...)`（`app.py:654`）
+- [ ] Plan Mode：`/plan` → `Agent.set_permission_mode(PermissionMode.PLAN)` + Agent loop 给 `permission_checker.plan_file_path = str(self._get_plan_path())`（`agent.py:476-478`）；下一轮 `WriteFile` 调 `check`，非 plan 文件被 Deny
+- [ ] HITL：默认模式下让模型写新文件，TUI 弹三选项 `Yes / Yes, and don't ask again for this pattern / No`（`RooCode/permission_dialog.py:11-15`），与 `PermissionResponse.ALLOW / ALLOW_ALWAYS / DENY` 对应
+- [ ] 自学习：选 `ALLOW_ALWAYS` 时 `agent.py:847-852` 用 `extract_content` + 截断 60 字符 + `*` 通配生成 `Rule`，append 到 `.RooCode/permissions.local.yaml`
+- [ ] 危险命令防御不可绕过：`PermissionMode.BYPASS` 时 `checker.py:51-54` 在模式矩阵之前先 `detector.detect`，让 Agent 跑 `rm -rf /` 仍 Deny（`tests/test_permissions.py:test_bypass_still_blocks_dangerous` 已覆盖）
+- [ ] 留存证据: 验收阶段未自动保存日志；如需补，在 `.RooCode/permissions.local.yaml` 中观察 `ALLOW_ALWAYS` 写入的 YAML 列表项 `[{rule: "WriteFile(...)", effect: "allow"}, ...]`
+
+## 5. 文档
+- [ ] spec.md / tasks.md / checklist.md 三件套齐全（`docs/python/ch06/`）
+- [ ] commit 信息标注 `ch06` 与三件套关闭状态（待统一打包提交）
